@@ -52,7 +52,8 @@ function normalizeHookText(text: string): string {
     .trim();
 }
 
-function tokenizeText(text: string): Set<string> {
+/** Tokenize text using NFKC normalization, lowercase word splitting, and CJK bigrams. */
+export function tokenizeText(text: string): Set<string> {
   const normalized = normalizeHookText(text);
   const tokens = new Set<string>();
   if (!normalized) {
