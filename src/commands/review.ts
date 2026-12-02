@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { getActiveProfile } from '../core/config.js';
 import { acquireStateLock, isPaused } from '../core/lock.js';
 import { withStateRollback } from '../core/rollback.js';
 import {
@@ -13,11 +14,14 @@ import {
 import { createLlmAdapter } from '../llm/adapters.js';
 import { buildReviewPrompt, parseReviewOutput } from '../llm/contract.js';
 import { syncMemoryMirror } from '../memory/mirror.js';
+import { inferPlatformFromLane, prefetchOutliers } from '../providers/outliers.js';
+import { getProvider } from '../providers/registry.js';
 import type {
   AntiPatternEntry,
   CrealoopConfig,
   CrealoopCredentials,
   HealthState,
+  LaneConfig,
   LlmAdapter,
   LlmContext,
   Locale,
@@ -25,6 +29,7 @@ import type {
   PendingReviewItem,
   PlaybookRule,
   PredictionRecord,
+  ProviderAdapter,
   ReviewOutput
 } from '../types.js';
 
@@ -37,12 +42,15 @@ export interface ReviewOptions {
   config?: CrealoopConfig;
   credentials?: CrealoopCredentials;
   llmAdapter?: LlmAdapter;
+  providerAdapters?: Map<string, ProviderAdapter>;
   mode?: 'queue-only' | 'auto';
   dryRun?: boolean;
   dryRunPrompt?: boolean;
   exportPromptPath?: string | boolean;
   applyPath?: string;
   maxReviewsPerRun?: number;
+  xMaxQueries?: number;
+  maxAgeDays?: number;
   pauseFilePath?: string;
   locale?: Locale;
   postSyncCmd?: string[];
@@ -125,7 +133,7 @@ function buildBundle(
       recent_predictions: predictions,
       rules,
       anti_patterns: antiPatterns,
-      ...(outliersByLane?.[lane] ? { outliers: outliersByLane[lane] } : {})
+      ...(outliersByLane?.[lane]?.length ? { outliers: outliersByLane[lane] } : {})
     };
   }
 
@@ -133,6 +141,22 @@ function buildBundle(
     pending_items: selected,
     lanes: laneData
   };
+}
+
+function resolveReviewAdapters(
+  lanes: string[],
+  laneConfigs?: Record<string, LaneConfig>
+): Map<string, ProviderAdapter> {
+  const adapters = new Map<string, ProviderAdapter>();
+  for (const lane of lanes) {
+    const platform = laneConfigs?.[lane]?.platform ?? inferPlatformFromLane(lane);
+    const adapter = getProvider(platform);
+    if (adapter) {
+      adapters.set(lane, adapter);
+      adapters.set(platform, adapter);
+    }
+  }
+  return adapters;
 }
 
 function readHealth(healthPath: string, nowIso: string): HealthState {
@@ -494,7 +518,33 @@ export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
     };
   }
 
-  const bundle = buildBundle(opts.stateDir, opts.lanes, selected, opts.outliersByLane);
+  let outliersByLane = opts.outliersByLane;
+  if (!outliersByLane && mode === 'auto') {
+    const outlierTargets = selected.filter(
+      (item) => item.status === 'pending' && (item.reason === 'miss' || item.reason === 'win_outlier')
+    );
+    if (outlierTargets.length > 0) {
+      let laneConfigs: Record<string, LaneConfig> | undefined;
+      if (opts.config) {
+        try {
+          laneConfigs = getActiveProfile(opts.config, opts.profileName).lanes;
+        } catch {
+          laneConfigs = undefined;
+        }
+      }
+      const targetLanes = Array.from(new Set([...opts.lanes, ...outlierTargets.map((i) => i.lane)]));
+      const adapters = opts.providerAdapters ?? resolveReviewAdapters(targetLanes, laneConfigs);
+      outliersByLane = await prefetchOutliers(outlierTargets, adapters, {
+        credentials: opts.credentials,
+        laneConfigs,
+        nowIso,
+        xMaxQueries: opts.xMaxQueries,
+        maxAgeDays: opts.maxAgeDays
+      });
+    }
+  }
+
+  const bundle = buildBundle(opts.stateDir, opts.lanes, selected, outliersByLane);
   const prompt = buildReviewPrompt(bundle, locale);
 
   if (opts.dryRunPrompt) {
