@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import * as clack from '@clack/prompts';
+import { runAuth } from './commands/auth.js';
 import { runCollect } from './commands/collect.js';
 import { runDemo } from './commands/demo.js';
 import { runDoctor } from './commands/doctor.js';
@@ -37,6 +38,7 @@ function printHelp(locale: Locale): void {
     '',
     'Commands:',
     '  init       Initialize workspace/global config, 0600 credentials, state, and .gitignore',
+    '  auth       Authenticate browser sessions, repair expired auth, or set up API/OAuth',
     '  draft      Stage 0: Preload memory, lock prediction & run G-DEMAND/G-ANTI/G-HOOK',
     '  collect    Stage 1: Collect metrics (--csv <file> | --manual <json>), bind & score',
     '  review     Stage 2: Diagnose misses/outliers with redaction & rollback safety',
@@ -392,7 +394,13 @@ export async function runCli(argv: string[]): Promise<number> {
       'export-prompt': { type: 'string' },
       apply: { type: 'string' },
       'max-reviews': { type: 'string' },
-      json: { type: 'boolean' }
+      json: { type: 'boolean' },
+      api: { type: 'boolean' },
+      token: { type: 'string' },
+      'user-id': { type: 'string' },
+      channel: { type: 'string' },
+      'downloads-dir': { type: 'string' },
+      timeout: { type: 'string' }
     }
   });
 
@@ -686,6 +694,40 @@ export async function runCli(argv: string[]): Promise<number> {
             lessons: res.lessonsPromoted ?? 0
           })}\n`
         );
+      }
+      return 0;
+    }
+
+    case 'auth': {
+      const target = positionals[1];
+      const timeoutVal =
+        typeof values.timeout === 'string' && Number.isFinite(Number(values.timeout))
+          ? Number(values.timeout)
+          : undefined;
+      const res = await runAuth({
+        workspace: workspaceOpt,
+        profileName: profileOpt,
+        langOverride: langOpt,
+        target,
+        api: Boolean(values.api),
+        token: typeof values.token === 'string' ? values.token : undefined,
+        userId: typeof values['user-id'] === 'string' ? values['user-id'] : undefined,
+        channelId: typeof values.channel === 'string' ? values.channel : undefined,
+        downloadsDir:
+          typeof values['downloads-dir'] === 'string' ? values['downloads-dir'] : undefined,
+        timeoutMs: timeoutVal,
+        onStatus: (msg) => process.stdout.write(`${msg}\n`)
+      });
+      if (!res.ok) {
+        process.stderr.write(`${res.message}\n`);
+        return 1;
+      }
+      process.stdout.write(`${res.message}\n`);
+      if (res.channelId) {
+        process.stdout.write(`Pinned channel: ${res.channelId}\n`);
+      }
+      if (res.maskedToken) {
+        process.stdout.write(`Credential: ${res.maskedToken}\n`);
       }
       return 0;
     }

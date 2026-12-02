@@ -1,0 +1,699 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import * as clack from '@clack/prompts';
+import {
+  runAuthRepair,
+  runBrowserSessionAuth,
+  type BrowserSessionAuthOptions
+} from '../auth/browser-auth.js';
+import { runGuidedYouTubeOAuth } from '../auth/guided-oauth.js';
+import {
+  createBrowserDriver,
+  type BrowserDriver,
+  type BrowserPage
+} from '../browser/driver.js';
+import { getActiveProfile, loadConfig, saveConfig } from '../core/config.js';
+import {
+  loadCredentials,
+  maskSecret,
+  resolveSecretValue,
+  saveCredentials
+} from '../core/credentials.js';
+import { resolveCrealoopPaths } from '../core/paths.js';
+import { detectLocale, t } from '../i18n/index.js';
+import { InstagramProvider } from '../providers/instagram.js';
+import { checkMetaTokenExpiry, isTokenExpired } from '../providers/network-dom-helpers.js';
+import { defaultProviderRegistry, getProvider } from '../providers/registry.js';
+import { ThreadsProvider } from '../providers/threads.js';
+import { XProvider } from '../providers/x.js';
+import { YouTubeProvider, type YouTubeChannelInfo } from '../providers/youtube.js';
+import type {
+  CrealoopConfig,
+  CrealoopCredentials,
+  HealthState,
+  LaneConfig,
+  Locale,
+  PlatformId,
+  ProfileConfig,
+  ProviderAdapter
+} from '../types.js';
+
+const BUILTIN_PLATFORMS: readonly PlatformId[] = [
+  'youtube',
+  'instagram',
+  'x',
+  'threads',
+  'tiktok',
+  'reddit',
+  'linkedin',
+  'facebook',
+  'custom'
+];
+
+/** Minimal interactive prompter contract used by `runAuth()`. */
+export interface AuthPrompter {
+  select: typeof clack.select;
+  text: typeof clack.text;
+  password: typeof clack.password;
+  isCancel: typeof clack.isCancel;
+}
+
+/** Input options for `runAuth()`. */
+export interface RunAuthOptions {
+  workspace?: string;
+  configPath?: string;
+  credentialsPath?: string;
+  stateDir?: string;
+  profileName?: string;
+  langOverride?: string;
+  target?: string;
+  api?: boolean;
+  token?: string;
+  userId?: string;
+  channelId?: string;
+  expiresAt?: string;
+  downloadsDir?: string;
+  callbackPort?: number;
+  timeoutMs?: number;
+  driver?: BrowserDriver;
+  openUrl?: (url: string) => Promise<void>;
+  fetchImpl?: typeof fetch;
+  checkLoggedIn?: (page?: BrowserPage) => Promise<boolean> | boolean;
+  prompter?: AuthPrompter;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  onStatus?: (message: string) => void;
+}
+
+/** Structured result returned by `runAuth()`. */
+export interface RunAuthResult {
+  ok: boolean;
+  mode: 'repair' | 'browser' | 'api';
+  target: string;
+  locale: Locale;
+  message: string;
+  repairedPlatforms?: string[];
+  channelId?: string;
+  channels?: YouTubeChannelInfo[];
+  maskedToken?: string;
+}
+
+function isSupportedPlatform(target: string): target is PlatformId {
+  return (
+    (BUILTIN_PLATFORMS as readonly string[]).includes(target) ||
+    defaultProviderRegistry.hasProvider(target)
+  );
+}
+
+function readHealthState(healthPath: string): HealthState {
+  if (!fs.existsSync(healthPath)) {
+    return {
+      status: 'ok',
+      consecutive_parser_failures: 0,
+      updated_at: new Date().toISOString()
+    };
+  }
+  try {
+    return JSON.parse(fs.readFileSync(healthPath, 'utf8')) as HealthState;
+  } catch {
+    return {
+      status: 'parser_error',
+      consecutive_parser_failures: 0,
+      updated_at: new Date().toISOString()
+    };
+  }
+}
+
+function writeHealthState(healthPath: string, health: HealthState): void {
+  fs.mkdirSync(path.dirname(healthPath), { recursive: true });
+  fs.writeFileSync(healthPath, `${JSON.stringify(health, null, 2)}\n`, 'utf8');
+}
+
+function detectExpiredCredentialPlatforms(creds: CrealoopCredentials): PlatformId[] {
+  const expired: PlatformId[] = [];
+  if (creds.youtube?.access_token && isTokenExpired(creds.youtube.expires_at)) {
+    expired.push('youtube');
+  }
+  if (creds.instagram?.access_token && checkMetaTokenExpiry(creds.instagram.expires_at).expired) {
+    expired.push('instagram');
+  }
+  if (creds.threads?.access_token && checkMetaTokenExpiry(creds.threads.expires_at).expired) {
+    expired.push('threads');
+  }
+  return expired;
+}
+
+function createVerificationProvider(
+  target: PlatformId,
+  fetchImpl?: typeof fetch
+): ProviderAdapter | undefined {
+  switch (target) {
+    case 'youtube':
+      return new YouTubeProvider({ fetchImpl });
+    case 'instagram':
+      return new InstagramProvider({ fetchImpl });
+    case 'x':
+      return new XProvider({ fetchImpl });
+    case 'threads':
+      return new ThreadsProvider({ fetchImpl });
+    default:
+      return getProvider(target);
+  }
+}
+
+function findLaneForPlatform(
+  lanes: Record<string, LaneConfig>,
+  platform: PlatformId
+): { lane: string; laneConfig: LaneConfig } {
+  for (const [lane, cfg] of Object.entries(lanes)) {
+    if (cfg.platform === platform) {
+      return { lane, laneConfig: cfg };
+    }
+  }
+  return { lane: platform, laneConfig: { platform } };
+}
+
+function pinYouTubeChannel(
+  configPath: string,
+  config: CrealoopConfig,
+  profile: ProfileConfig,
+  credentialsPath: string,
+  creds: CrealoopCredentials,
+  channelId: string,
+  platform: NodeJS.Platform
+): void {
+  const nextCreds: CrealoopCredentials = {
+    ...creds,
+    youtube: {
+      ...creds.youtube,
+      channel_id: channelId
+    }
+  };
+  saveCredentials(credentialsPath, nextCreds, platform);
+
+  let changed = false;
+  for (const laneCfg of Object.values(profile.lanes)) {
+    if (laneCfg.platform === 'youtube' && laneCfg.channel_id !== channelId) {
+      laneCfg.channel_id = channelId;
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveConfig(configPath, config);
+  }
+}
+
+async function resolveInteractiveAuthTarget(
+  ui: AuthPrompter,
+  locale: Locale,
+  initialApi: boolean
+): Promise<{ target: string; api: boolean } | null> {
+  const chosenTarget = await ui.select({
+    message: t(locale, 'auth.title'),
+    options: [
+      { value: 'repair', label: 'repair — Re-authenticate expired sessions' },
+      { value: 'youtube', label: 'youtube' },
+      { value: 'instagram', label: 'instagram' },
+      { value: 'x', label: 'x' },
+      { value: 'threads', label: 'threads' }
+    ]
+  });
+  if (ui.isCancel(chosenTarget)) {
+    return null;
+  }
+
+  const target = String(chosenTarget);
+  if (target === 'repair' || initialApi) {
+    return { target, api: initialApi };
+  }
+
+  const chosenMode = await ui.select({
+    message: locale === 'ko' ? '인증 방식을 선택하세요' : 'Select authentication mode',
+    options: [
+      { value: 'browser', label: 'Browser Session (Zero-Key)' },
+      { value: 'api', label: 'API / OAuth (--api)' }
+    ]
+  });
+  if (ui.isCancel(chosenMode)) {
+    return null;
+  }
+  return { target, api: chosenMode === 'api' };
+}
+
+async function handleAuthRepair(opts: {
+  healthPath: string;
+  profile: ProfileConfig;
+  creds: CrealoopCredentials;
+  driver?: BrowserDriver;
+  browserProfileDir: string;
+  timeoutMs?: number;
+  locale: Locale;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+}): Promise<RunAuthResult> {
+  const health = readHealthState(opts.healthPath);
+  const expiredCredPlatforms = detectExpiredCredentialPlatforms(opts.creds);
+  const mergedAffected = Array.from(
+    new Set([...(health.affected_platforms ?? []), ...expiredCredPlatforms])
+  );
+
+  const effectiveHealth: HealthState =
+    health.status === 'auth_expired' || mergedAffected.length === 0
+      ? health
+      : {
+          ...health,
+          status: 'auth_expired',
+          affected_platforms: mergedAffected
+        };
+
+  if (
+    effectiveHealth.status !== 'auth_expired' &&
+    (!effectiveHealth.affected_platforms || effectiveHealth.affected_platforms.length === 0)
+  ) {
+    return {
+      ok: true,
+      mode: 'repair',
+      target: 'repair',
+      locale: opts.locale,
+      repairedPlatforms: [],
+      message: t(opts.locale, 'auth.repair_none')
+    };
+  }
+
+  const ownsDriver = !opts.driver;
+  const driver =
+    opts.driver ??
+    (await createBrowserDriver(opts.profile.browser_driver ?? 'auto', {
+      profileDir: opts.browserProfileDir,
+      env: opts.env,
+      platform: opts.platform
+    }));
+
+  try {
+    const repaired = await runAuthRepair(effectiveHealth, opts.profile.lanes, driver, {
+      timeoutMs: opts.timeoutMs
+    });
+
+    if (repaired.length === 0) {
+      return {
+        ok: false,
+        mode: 'repair',
+        target: 'repair',
+        locale: opts.locale,
+        repairedPlatforms: [],
+        message: t(opts.locale, 'auth.repair_none')
+      };
+    }
+
+    const remainingAffected = (effectiveHealth.affected_platforms ?? []).filter(
+      (p) => !repaired.includes(p)
+    );
+    const nextHealth: HealthState =
+      remainingAffected.length === 0
+        ? {
+            status: 'ok',
+            consecutive_parser_failures: health.consecutive_parser_failures ?? 0,
+            updated_at: new Date().toISOString()
+          }
+        : {
+            ...effectiveHealth,
+            status: 'auth_expired',
+            affected_platforms: remainingAffected,
+            updated_at: new Date().toISOString()
+          };
+    writeHealthState(opts.healthPath, nextHealth);
+
+    return {
+      ok: true,
+      mode: 'repair',
+      target: 'repair',
+      locale: opts.locale,
+      repairedPlatforms: repaired,
+      message: t(opts.locale, 'auth.repair_done', { platforms: repaired.join(', ') })
+    };
+  } finally {
+    if (ownsDriver) {
+      await driver.close?.();
+    }
+  }
+}
+
+async function handleApiAuth(opts: {
+  target: PlatformId;
+  runOpts: RunAuthOptions;
+  configPath: string;
+  config: CrealoopConfig;
+  profile: ProfileConfig;
+  credentialsPath: string;
+  creds: CrealoopCredentials;
+  browserProfileDir: string;
+  locale: Locale;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  ui?: AuthPrompter;
+  isInteractive: boolean;
+}): Promise<RunAuthResult> {
+  if (opts.target === 'youtube') {
+    const ownsDriver = !opts.runOpts.driver && !opts.runOpts.openUrl;
+    const driver =
+      opts.runOpts.driver ??
+      (opts.runOpts.openUrl
+        ? undefined
+        : await createBrowserDriver(opts.profile.browser_driver ?? 'auto', {
+            profileDir: opts.browserProfileDir,
+            env: opts.env,
+            platform: opts.platform
+          }));
+
+    try {
+      const oauthRes = await runGuidedYouTubeOAuth({
+        credentialsPath: opts.credentialsPath,
+        configPath: opts.configPath,
+        profileName: opts.runOpts.profileName,
+        downloadsDir: opts.runOpts.downloadsDir,
+        driver,
+        openUrl: opts.runOpts.openUrl,
+        callbackPort: opts.runOpts.callbackPort,
+        timeoutMs: opts.runOpts.timeoutMs,
+        fetchImpl: opts.runOpts.fetchImpl,
+        channelId: opts.runOpts.channelId,
+        env: opts.env,
+        platform: opts.platform,
+        onStatus: opts.runOpts.onStatus
+      });
+
+      return {
+        ok: true,
+        mode: 'api',
+        target: opts.target,
+        locale: opts.locale,
+        ...(oauthRes.channelId ? { channelId: oauthRes.channelId } : {}),
+        channels: oauthRes.channels,
+        message: t(opts.locale, 'auth.ok', { platform: opts.target })
+      };
+    } finally {
+      if (ownsDriver && driver) {
+        await driver.close?.();
+      }
+    }
+  }
+
+  let token = opts.runOpts.token?.trim() ?? '';
+  if (!token && opts.isInteractive && opts.ui) {
+    const entered = await opts.ui.password({
+      message:
+        opts.locale === 'ko'
+          ? `${opts.target} API 토큰 또는 env:VAR_NAME 입력`
+          : `Enter ${opts.target} API token (or env:VAR_NAME)`
+    });
+    if (opts.ui.isCancel(entered)) {
+      return {
+        ok: false,
+        mode: 'api',
+        target: opts.target,
+        locale: opts.locale,
+        message: t(opts.locale, 'cli.cancelled')
+      };
+    }
+    token = String(entered).trim();
+  }
+
+  if (!token) {
+    return {
+      ok: false,
+      mode: 'api',
+      target: opts.target,
+      locale: opts.locale,
+      message: `Missing API token for ${opts.target}; pass --token <value|env:VAR_NAME>.`
+    };
+  }
+
+  const resolvedToken = resolveSecretValue(token, opts.env);
+  if (!resolvedToken) {
+    return {
+      ok: false,
+      mode: 'api',
+      target: opts.target,
+      locale: opts.locale,
+      message: token.startsWith('env:')
+        ? `Environment variable "${token.slice(4).trim()}" is not set or empty.`
+        : `Missing API token for ${opts.target}.`
+    };
+  }
+
+  const withPlatformToken = (
+    baseCreds: CrealoopCredentials,
+    storedOrResolvedToken: string
+  ): CrealoopCredentials => {
+    const updated: CrealoopCredentials = { ...baseCreds };
+    if (opts.target === 'instagram') {
+      updated.instagram = {
+        ...updated.instagram,
+        access_token: storedOrResolvedToken,
+        ...(opts.runOpts.userId ? { user_id: opts.runOpts.userId } : {}),
+        ...(opts.runOpts.expiresAt ? { expires_at: opts.runOpts.expiresAt } : {})
+      };
+    } else if (opts.target === 'threads') {
+      updated.threads = {
+        ...updated.threads,
+        access_token: storedOrResolvedToken,
+        ...(opts.runOpts.userId ? { user_id: opts.runOpts.userId } : {}),
+        ...(opts.runOpts.expiresAt ? { expires_at: opts.runOpts.expiresAt } : {})
+      };
+    } else if (opts.target === 'x') {
+      updated.x = {
+        ...updated.x,
+        bearer_token: storedOrResolvedToken
+      };
+    } else {
+      updated.providers = {
+        ...(updated.providers ?? {}),
+        [opts.target]: {
+          ...(updated.providers?.[opts.target] ?? {}),
+          api_token: storedOrResolvedToken
+        }
+      };
+    }
+    return updated;
+  };
+
+  const nextCreds = withPlatformToken(opts.creds, token);
+  const verifyCreds = withPlatformToken(opts.creds, resolvedToken);
+
+  const provider = createVerificationProvider(opts.target, opts.runOpts.fetchImpl);
+  const { lane, laneConfig } = findLaneForPlatform(opts.profile.lanes, opts.target);
+  let channelId: string | undefined;
+
+  if (provider) {
+    const verifyRes = await provider.verifyAuth({
+      lane,
+      laneConfig,
+      credentials: verifyCreds
+    });
+    if (!verifyRes.ok) {
+      return {
+        ok: false,
+        mode: 'api',
+        target: opts.target,
+        locale: opts.locale,
+        message: `Authentication verification failed for ${opts.target}: ${verifyRes.reason ?? 'unknown'}`
+      };
+    }
+    channelId = verifyRes.channelId;
+  }
+
+  saveCredentials(opts.credentialsPath, nextCreds, opts.platform);
+
+  return {
+    ok: true,
+    mode: 'api',
+    target: opts.target,
+    locale: opts.locale,
+    ...(channelId ? { channelId } : {}),
+    maskedToken: maskSecret(resolvedToken),
+    message: t(opts.locale, 'auth.ok', { platform: opts.target })
+  };
+}
+
+/**
+ * Authenticate a single platform via visible browser login (`Zero-Key`),
+ * repair expired browser sessions (`repair`), or configure API/OAuth credentials (`--api`).
+ */
+export async function runAuth(opts: RunAuthOptions = {}): Promise<RunAuthResult> {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const paths = resolveCrealoopPaths({ workspace: opts.workspace, env, platform });
+  const configPath = opts.configPath ?? paths.configPath;
+  const credentialsPath = opts.credentialsPath ?? paths.credentialsPath;
+
+  if (!fs.existsSync(configPath)) {
+    throw new Error(
+      `crealoop is not initialized at ${configPath}. Run "crealoop init" first.`
+    );
+  }
+
+  const config = loadConfig(configPath);
+  const profile = getActiveProfile(config, opts.profileName);
+  const stateDir = opts.stateDir ?? profile.state_dir ?? paths.stateDir;
+  const locale = detectLocale(env, opts.langOverride ?? config.locale);
+  const creds = loadCredentials(credentialsPath);
+  const healthPath = path.join(stateDir, 'queue', 'health.json');
+
+  const isInteractive = Boolean(
+    opts.prompter || (process.stdin.isTTY && process.stdout.isTTY)
+  );
+  const ui: AuthPrompter | undefined = opts.prompter ?? (isInteractive ? clack : undefined);
+
+  let target = opts.target?.trim().toLowerCase() ?? '';
+  let apiMode = Boolean(opts.api);
+
+  if (!target) {
+    if (ui) {
+      const picked = await resolveInteractiveAuthTarget(ui, locale, apiMode);
+      if (!picked) {
+        return {
+          ok: false,
+          mode: apiMode ? 'api' : 'browser',
+          target: '',
+          locale,
+          message: t(locale, 'cli.cancelled')
+        };
+      }
+      target = picked.target;
+      apiMode = picked.api;
+    } else {
+      return {
+        ok: false,
+        mode: apiMode ? 'api' : 'browser',
+        target: '',
+        locale,
+        message: 'Specify an auth target: youtube, instagram, x, threads, <provider>, or repair.'
+      };
+    }
+  }
+
+  if (target === 'repair') {
+    return handleAuthRepair({
+      healthPath,
+      profile,
+      creds,
+      driver: opts.driver,
+      browserProfileDir: paths.browserProfileDir,
+      timeoutMs: opts.timeoutMs,
+      locale,
+      env,
+      platform
+    });
+  }
+
+  if (!isSupportedPlatform(target)) {
+    return {
+      ok: false,
+      mode: apiMode ? 'api' : 'browser',
+      target,
+      locale,
+      message: `Unsupported auth platform "${target}".`
+    };
+  }
+
+  if (apiMode) {
+    return handleApiAuth({
+      target,
+      runOpts: opts,
+      configPath,
+      config,
+      profile,
+      credentialsPath,
+      creds,
+      browserProfileDir: paths.browserProfileDir,
+      locale,
+      env,
+      platform,
+      ui,
+      isInteractive
+    });
+  }
+
+  if (target === 'custom') {
+    return {
+      ok: true,
+      mode: 'browser',
+      target,
+      locale,
+      message: t(locale, 'auth.ok', { platform: target })
+    };
+  }
+
+  const ownsDriver = !opts.driver;
+  const driver =
+    opts.driver ??
+    (await createBrowserDriver(profile.browser_driver ?? 'auto', {
+      profileDir: paths.browserProfileDir,
+      env,
+      platform
+    }));
+
+  try {
+    opts.onStatus?.(t(locale, 'auth.browser_waiting'));
+
+    const selectChannel: BrowserSessionAuthOptions['selectChannel'] =
+      target === 'youtube' && ui && !opts.channelId
+        ? async (channels) => {
+            if (channels.length <= 1) return channels[0]?.id;
+            const choice = await ui.select({
+              message:
+                locale === 'ko'
+                  ? '고정할 YouTube 채널을 선택하세요'
+                  : 'Select YouTube channel to pin',
+              options: channels.map((c) => ({
+                value: c.id,
+                label: `${c.title} (${c.id})`
+              }))
+            });
+            return ui.isCancel(choice) ? undefined : String(choice);
+          }
+        : undefined;
+
+    const sessionRes = await runBrowserSessionAuth(target, driver, opts.checkLoggedIn, {
+      timeoutMs: opts.timeoutMs,
+      selectChannel
+    });
+
+    if (!sessionRes.ok) {
+      return {
+        ok: false,
+        mode: 'browser',
+        target,
+        locale,
+        message: `Browser authentication failed or timed out for ${target}.`
+      };
+    }
+
+    const pinnedChannelId = opts.channelId ?? sessionRes.channelId;
+    if (target === 'youtube' && pinnedChannelId) {
+      pinYouTubeChannel(
+        configPath,
+        config,
+        profile,
+        credentialsPath,
+        creds,
+        pinnedChannelId,
+        platform
+      );
+    }
+
+    return {
+      ok: true,
+      mode: 'browser',
+      target,
+      locale,
+      ...(pinnedChannelId ? { channelId: pinnedChannelId } : {}),
+      ...(sessionRes.channels ? { channels: sessionRes.channels } : {}),
+      message: t(locale, 'auth.ok', { platform: target })
+    };
+  } finally {
+    if (ownsDriver) {
+      await driver.close?.();
+    }
+  }
+}
