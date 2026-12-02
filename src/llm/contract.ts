@@ -101,6 +101,17 @@ function extractJsonCandidates(raw: string): string[] {
   return candidates;
 }
 
+function assertSafeOptionalLane(item: Record<string, unknown>, context: string): void {
+  if (item.lane === undefined) return;
+  if (
+    typeof item.lane !== 'string' ||
+    item.lane.trim().length === 0 ||
+    /[/\\\0]|\.\./.test(item.lane)
+  ) {
+    throw new Error(`Invalid ReviewOutput: ${context}.lane is invalid`);
+  }
+}
+
 function validateRulePatches(raw: unknown): RuleUpdatePatch[] {
   if (!Array.isArray(raw)) {
     throw new Error('Invalid ReviewOutput: "rule_updates" must be an array');
@@ -109,6 +120,7 @@ function validateRulePatches(raw: unknown): RuleUpdatePatch[] {
     if (!isPlainObject(item)) {
       throw new Error(`Invalid ReviewOutput: rule_updates[${idx}] must be an object`);
     }
+    assertSafeOptionalLane(item, `rule_updates[${idx}]`);
     if (typeof item.action !== 'string' || !RULE_ACTIONS.has(item.action)) {
       throw new Error(`Invalid ReviewOutput: rule_updates[${idx}].action is invalid`);
     }
@@ -127,6 +139,7 @@ function validateAntiPatternPatches(raw: unknown): AntiPatternUpdatePatch[] {
     if (!isPlainObject(item)) {
       throw new Error(`Invalid ReviewOutput: anti_pattern_updates[${idx}] must be an object`);
     }
+    assertSafeOptionalLane(item, `anti_pattern_updates[${idx}]`);
     if (typeof item.action !== 'string' || !ANTI_ACTIONS.has(item.action)) {
       throw new Error(`Invalid ReviewOutput: anti_pattern_updates[${idx}].action is invalid`);
     }
@@ -147,6 +160,7 @@ function validateNewPredictions(raw: unknown): Partial<PredictionRecord>[] {
     if (!isPlainObject(item)) {
       throw new Error(`Invalid ReviewOutput: new_predictions[${idx}] must be an object`);
     }
+    assertSafeOptionalLane(item, `new_predictions[${idx}]`);
     const { p10, p50, p90 } = item;
     if (p10 !== undefined || p50 !== undefined || p90 !== undefined) {
       if (

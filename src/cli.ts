@@ -133,11 +133,22 @@ function loadRuntimeContext(opts: {
   return { paths, config, profile, stateDir, lanes, locale };
 }
 
-async function runInteractiveMenu(opts: {
+export interface InteractivePrompter {
+  intro: typeof clack.intro;
+  note: typeof clack.note;
+  outro: typeof clack.outro;
+  select: typeof clack.select;
+  text: typeof clack.text;
+  isCancel: typeof clack.isCancel;
+}
+
+export async function runInteractiveMenu(opts: {
   workspace?: string;
   profileName?: string;
   langOverride?: string;
+  prompter?: InteractivePrompter;
 }): Promise<number> {
+  const ui = opts.prompter ?? clack;
   const initialLocale = detectLocale(process.env, opts.langOverride);
   const paths = resolveCrealoopPaths({ workspace: opts.workspace });
 
@@ -147,13 +158,13 @@ async function runInteractiveMenu(opts: {
       lang: opts.langOverride,
       profile: opts.profileName
     });
-    clack.outro(t(initRes.locale, 'init.complete', { path: initRes.configPath }));
+    ui.outro(t(initRes.locale, 'init.complete', { path: initRes.configPath }));
   }
 
   const ctx = loadRuntimeContext(opts);
   const stats = readDashboardBannerStats(ctx.stateDir);
-  clack.intro(t(ctx.locale, 'cli.title'));
-  clack.note(
+  ui.intro(t(ctx.locale, 'cli.title'));
+  ui.note(
     t(ctx.locale, 'cli.banner.health', {
       status: stats.status,
       pending: stats.pending,
@@ -161,7 +172,7 @@ async function runInteractiveMenu(opts: {
     })
   );
 
-  const action = await clack.select({
+  const action = await ui.select({
     message: t(ctx.locale, 'cli.menu.prompt'),
     options: [
       { value: 'draft', label: t(ctx.locale, 'cli.menu.draft') },
@@ -175,14 +186,14 @@ async function runInteractiveMenu(opts: {
     ]
   });
 
-  if (clack.isCancel(action) || action === 'exit') {
-    clack.outro(t(ctx.locale, 'cli.cancelled'));
+  if (ui.isCancel(action) || action === 'exit') {
+    ui.outro(t(ctx.locale, 'cli.cancelled'));
     return 0;
   }
 
   if (action === 'demo') {
     const res = await runDemo({ locale: ctx.locale });
-    clack.outro(
+    ui.outro(
       t(ctx.locale, 'demo.complete', { ms: res.durationMs, path: res.dashboardPath })
     );
     return 0;
@@ -196,7 +207,7 @@ async function runInteractiveMenu(opts: {
     for (const check of res.checks) {
       process.stdout.write(`[${check.status.toUpperCase()}] ${check.name}: ${check.detail}\n`);
     }
-    clack.outro(
+    ui.outro(
       res.ok
         ? t(ctx.locale, 'doctor.ok', { count: res.checks.length })
         : t(ctx.locale, 'doctor.issues', { passed: res.passed, failed: res.failed })
@@ -213,7 +224,7 @@ async function runInteractiveMenu(opts: {
       locale: ctx.locale,
       postSyncCmd: ctx.profile.post_sync_cmd
     });
-    clack.outro(
+    ui.outro(
       t(ctx.locale, 'memory.synced', {
         files: res.filesWritten?.length ?? 0,
         lessons: res.lessonsPromoted ?? 0
@@ -228,6 +239,7 @@ async function runInteractiveMenu(opts: {
       stateDir: ctx.stateDir,
       memoryRoot: ctx.profile.memory_root,
       lanes: ctx.lanes,
+      profileName: opts.profileName,
       config: ctx.config,
       credentials: creds,
       mode: ctx.profile.review_mode ?? 'auto',
@@ -236,7 +248,7 @@ async function runInteractiveMenu(opts: {
       locale: ctx.locale,
       postSyncCmd: ctx.profile.post_sync_cmd
     });
-    clack.outro(
+    ui.outro(
       res.skipped
         ? t(ctx.locale, 'review.empty')
         : res.ok
@@ -249,15 +261,21 @@ async function runInteractiveMenu(opts: {
   if (action === 'draft') {
     const lane = ctx.lanes[0] ?? 'x-en';
     const laneConfig = ctx.profile.lanes[lane] ?? { platform: 'x' as PlatformId };
-    const hookText = await clack.text({ message: 'Hook text' });
-    if (clack.isCancel(hookText)) return 0;
-    const hypothesis = await clack.text({ message: 'Hypothesis' });
-    if (clack.isCancel(hypothesis)) return 0;
-    const p10 = Number(await clack.text({ message: 'p10', initialValue: '10' }));
-    const p50 = Number(await clack.text({ message: 'p50', initialValue: '25' }));
-    const p90 = Number(await clack.text({ message: 'p90', initialValue: '60' }));
-    const kill = await clack.text({ message: 'Kill condition', initialValue: 'impressions < 300' });
-    if (clack.isCancel(kill)) return 0;
+    const hookText = await ui.text({ message: 'Hook text' });
+    if (ui.isCancel(hookText)) return 0;
+    const hypothesis = await ui.text({ message: 'Hypothesis' });
+    if (ui.isCancel(hypothesis)) return 0;
+    const p10Raw = await ui.text({ message: 'p10', initialValue: '10' });
+    if (ui.isCancel(p10Raw)) return 0;
+    const p50Raw = await ui.text({ message: 'p50', initialValue: '25' });
+    if (ui.isCancel(p50Raw)) return 0;
+    const p90Raw = await ui.text({ message: 'p90', initialValue: '60' });
+    if (ui.isCancel(p90Raw)) return 0;
+    const p10 = Number(p10Raw);
+    const p50 = Number(p50Raw);
+    const p90 = Number(p90Raw);
+    const kill = await ui.text({ message: 'Kill condition', initialValue: 'impressions < 300' });
+    if (ui.isCancel(kill)) return 0;
 
     const draftRes = await runDraft({
       stateDir: ctx.stateDir,
@@ -280,18 +298,18 @@ async function runInteractiveMenu(opts: {
         .filter((q) => q.status === 'FAIL')
         .flatMap((q) => q.reasons)
         .join('; ');
-      clack.outro(
+      ui.outro(
         t(ctx.locale, 'draft.blocked', { gate: draftRes.blockedBy ?? 'QA', reasons })
       );
       return 1;
     }
-    clack.outro(t(ctx.locale, 'draft.passed', { id: draftRes.id ?? '', lane }));
+    ui.outro(t(ctx.locale, 'draft.passed', { id: draftRes.id ?? '', lane }));
     return 0;
   }
 
   if (action === 'collect') {
-    const csvInput = await clack.text({ message: 'CSV file path' });
-    if (clack.isCancel(csvInput)) return 0;
+    const csvInput = await ui.text({ message: 'CSV file path' });
+    if (ui.isCancel(csvInput)) return 0;
     const lane = ctx.lanes[0] ?? 'x-en';
     const laneConfig = ctx.profile.lanes[lane];
     const creds = loadCredentials(ctx.paths.credentialsPath);
@@ -304,7 +322,7 @@ async function runInteractiveMenu(opts: {
       pauseFilePath: ctx.paths.pauseFilePath,
       locale: ctx.locale
     });
-    clack.outro(
+    ui.outro(
       t(ctx.locale, 'collect.summary', {
         appended: res.appended,
         expired: res.expired,
@@ -314,7 +332,7 @@ async function runInteractiveMenu(opts: {
     return res.ok ? 0 : 1;
   }
 
-  clack.outro(
+  ui.outro(
     initialLocale === 'ko'
       ? 'Auth / Provider / Schedule 서브커맨드는 `crealoop --help`를 참고하세요.'
       : 'Use subcommands `auth`, `provider`, or `schedule` directly (`crealoop --help`).'
@@ -600,6 +618,7 @@ export async function runCli(argv: string[]): Promise<number> {
         stateDir: ctx.stateDir,
         memoryRoot: ctx.profile.memory_root,
         lanes,
+        profileName: profileOpt,
         config: ctx.config,
         credentials: creds,
         mode,

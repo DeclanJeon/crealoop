@@ -33,6 +33,7 @@ export interface ReviewOptions {
   stateDir: string;
   memoryRoot?: string;
   lanes: string[];
+  profileName?: string;
   config?: CrealoopConfig;
   credentials?: CrealoopCredentials;
   llmAdapter?: LlmAdapter;
@@ -150,6 +151,19 @@ function writeHealth(healthPath: string, health: HealthState): void {
   fs.writeFileSync(healthPath, `${JSON.stringify(health, null, 2)}\n`, 'utf8');
 }
 
+function validateTargetLane(targetLane: string, allowedLanes: Set<string>): void {
+  if (
+    !targetLane ||
+    targetLane.trim().length === 0 ||
+    /[/\\\0]|\.\./.test(targetLane) ||
+    (allowedLanes.size > 0 && !allowedLanes.has(targetLane))
+  ) {
+    throw new Error(
+      `Invalid target lane "${targetLane}" in ReviewOutput (allowed: ${Array.from(allowedLanes).join(', ') || 'none'})`
+    );
+  }
+}
+
 function applyReviewMutations(
   stateDir: string,
   lanes: string[],
@@ -159,12 +173,16 @@ function applyReviewMutations(
 ): { proposalPath?: string } {
   const today = nowIso.slice(0, 10);
   const defaultLane = selected[0]?.lane ?? lanes[0];
+  const allowedLanes = new Set(lanes);
 
   const groupByLane = <T extends { lane?: string }>(items: T[]): Map<string, T[]> => {
     const grouped = new Map<string, T[]>();
     for (const item of items) {
       const targetLane = item.lane ?? defaultLane;
-      if (!targetLane) continue;
+      if (!targetLane) {
+        throw new Error('ReviewOutput patch requires a target lane when no lane is configured');
+      }
+      validateTargetLane(targetLane, allowedLanes);
       const list = grouped.get(targetLane);
       if (list) {
         list.push(item);
@@ -361,6 +379,18 @@ function applyReviewMutations(
     writeJsonl(queuePath, updated);
   }
 
+  const healthPath = path.join(stateDir, 'queue', 'health.json');
+  const currentHealth = readHealth(healthPath, nowIso);
+  if (currentHealth.status === 'review_failed') {
+    const { last_error: _clearedError, ...rest } = currentHealth;
+    writeHealth(healthPath, {
+      ...rest,
+      status: 'ok',
+      consecutive_parser_failures: currentHealth.consecutive_parser_failures,
+      updated_at: nowIso
+    });
+  }
+
   return { proposalPath };
 }
 
@@ -534,7 +564,9 @@ export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
       }
     }
   };
-  const adapter = opts.llmAdapter ?? createLlmAdapter(fallbackConfig, creds);
+  const adapter =
+    opts.llmAdapter ??
+    createLlmAdapter(fallbackConfig, creds, { profileName: opts.profileName });
   const llmCtx: LlmContext = {
     config: fallbackConfig,
     credentials: creds,

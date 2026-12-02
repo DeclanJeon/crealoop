@@ -67,6 +67,18 @@ function inferPlatformFromLane(lane: string): PlatformId {
   return 'custom';
 }
 
+function pickLatestSnapshot(
+  a: NormalizedPostSnapshot,
+  b: NormalizedPostSnapshot
+): NormalizedPostSnapshot {
+  const aMs = Date.parse(a.snapshot.at);
+  const bMs = Date.parse(b.snapshot.at);
+  if (!Number.isNaN(aMs) && !Number.isNaN(bMs)) {
+    return bMs >= aMs ? b : a;
+  }
+  return b.snapshot.at >= a.snapshot.at ? b : a;
+}
+
 function computeMedian(values: number[]): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
@@ -213,6 +225,14 @@ export async function runCollect(opts: CollectOptions): Promise<CollectResult> {
     let predsChanged = false;
     const minSample = laneConfig.min_sample ?? defaults.minSample;
 
+    const collectedEntries: Array<{
+      post: NormalizedPostSnapshot;
+      matchedPred: PredictionRecord | null;
+      didAppend: boolean;
+    }> = [];
+
+    // Pass 1: match drafts and idempotently persist all collected snapshots first
+    // so baseline median calculations in Pass 2 are batch-order independent.
     for (const rawPost of collectRes.posts) {
       const post: NormalizedPostSnapshot = { ...rawPost, lane: opts.lane };
       const matchedPred = matchDraftPrediction(post, allPreds);
@@ -226,11 +246,33 @@ export async function runCollect(opts: CollectOptions): Promise<CollectResult> {
         allLanePosts.push(post);
       }
 
+      if (matchedPred && !matchedPred.post_id) {
+        matchedPred.post_id = post.id;
+        predsChanged = true;
+      }
+
+      collectedEntries.push({ post, matchedPred, didAppend });
+    }
+
+    const latestByPostId = new Map<string, NormalizedPostSnapshot>();
+    for (const entry of allLanePosts) {
+      const prev = latestByPostId.get(entry.id);
+      latestByPostId.set(entry.id, prev ? pickLatestSnapshot(prev, entry) : entry);
+    }
+
+    // Pass 2: score each entry against latest-snapshot-per-post baselineMedian,
+    // record calibration rows for newly appended snapshots, and update matchedPred.result
+    // only on new appends or unset results using the latest snapshot for that post.
+    const updatedPredResults = new Set<string>();
+    for (const { post, matchedPred, didAppend } of collectedEntries) {
       const postSnapshots = allLanePosts.filter((entry) => entry.id === post.id);
-      const otherValues = allLanePosts
-        .filter((entry) => entry.id !== post.id)
-        .map((entry) => entry.snapshot.kpi.value);
-      const baselineMedian = computeMedian(otherValues);
+      const otherLatestValues: number[] = [];
+      for (const [otherId, latestSnap] of latestByPostId.entries()) {
+        if (otherId !== post.id) {
+          otherLatestValues.push(latestSnap.snapshot.kpi.value);
+        }
+      }
+      const baselineMedian = computeMedian(otherLatestValues);
 
       const outcome = evaluateLatestSnapshot(
         postSnapshots,
@@ -240,25 +282,26 @@ export async function runCollect(opts: CollectOptions): Promise<CollectResult> {
       );
 
       if (matchedPred) {
-        if (!matchedPred.post_id) {
-          matchedPred.post_id = post.id;
+        const latestSnap = latestByPostId.get(post.id) ?? post;
+        if ((didAppend || !matchedPred.result) && !updatedPredResults.has(matchedPred.id)) {
+          const latestActual = latestSnap.snapshot.kpi.value;
+          const latestInInterval =
+            latestActual >= matchedPred.p10 && latestActual <= matchedPred.p90;
+          matchedPred.result = {
+            actual: latestActual,
+            error: latestActual - matchedPred.p50,
+            in_interval: latestInInterval,
+            recorded_at: nowIso
+          };
+          updatedPredResults.add(matchedPred.id);
           predsChanged = true;
         }
 
-        const actual = post.snapshot.kpi.value;
-        const inInterval = actual >= matchedPred.p10 && actual <= matchedPred.p90;
-        const biasDir: 'below' | 'in' | 'above' =
-          actual < matchedPred.p10 ? 'below' : actual > matchedPred.p90 ? 'above' : 'in';
-
-        matchedPred.result = {
-          actual,
-          error: actual - matchedPred.p50,
-          in_interval: inInterval,
-          recorded_at: nowIso
-        };
-        predsChanged = true;
-
         if (didAppend) {
+          const actual = post.snapshot.kpi.value;
+          const inInterval = actual >= matchedPred.p10 && actual <= matchedPred.p90;
+          const biasDir: 'below' | 'in' | 'above' =
+            actual < matchedPred.p10 ? 'below' : actual > matchedPred.p90 ? 'above' : 'in';
           appendCalibrationRow(calibrationPath, {
             date: nowIso.slice(0, 10),
             lane: opts.lane,
@@ -275,11 +318,12 @@ export async function runCollect(opts: CollectOptions): Promise<CollectResult> {
       }
 
       if (didAppend && (outcome === 'miss' || outcome === 'win_outlier')) {
+        const latestSnap = latestByPostId.get(post.id) ?? post;
         const duplicateQueue = existingQueue.some(
           (item) =>
             item.lane === opts.lane &&
             item.post_id === post.id &&
-            item.window_bucket === post.snapshot.window_bucket &&
+            item.window_bucket === latestSnap.snapshot.window_bucket &&
             item.reason === outcome
         );
         if (!duplicateQueue) {
@@ -290,8 +334,8 @@ export async function runCollect(opts: CollectOptions): Promise<CollectResult> {
             reason: outcome,
             status: 'pending',
             created_at: nowIso,
-            window_bucket: post.snapshot.window_bucket,
-            summary: `${outcome}: ${post.hook_text.slice(0, 80)} (${post.snapshot.kpi.name}=${post.snapshot.kpi.value}, impressions=${post.snapshot.impressions})`
+            window_bucket: latestSnap.snapshot.window_bucket,
+            summary: `${outcome}: ${latestSnap.hook_text.slice(0, 80)} (${latestSnap.snapshot.kpi.name}=${latestSnap.snapshot.kpi.value}, impressions=${latestSnap.snapshot.impressions})`
           };
           appendJsonl(queuePath, item);
           existingQueue.push(item);

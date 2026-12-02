@@ -142,6 +142,7 @@ function runCliProcess(
       resolve(stdout);
     });
 
+    child.stdin.on('error', () => {});
     child.stdin.write(stdinText);
     child.stdin.end();
   });

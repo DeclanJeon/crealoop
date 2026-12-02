@@ -12,8 +12,9 @@ import { runCollect } from '../src/commands/collect.js';
 import { runMemory } from '../src/commands/memory.js';
 import { runDoctor } from '../src/commands/doctor.js';
 import { runDemo } from '../src/commands/demo.js';
+import { runInteractiveMenu, type InteractivePrompter } from '../src/cli.js';
 import { initStateDir, readJsonl, stateCheck, writeYamlFile } from '../src/core/state.js';
-import type { PredictionRecord } from '../src/types.js';
+import type { PendingReviewItem, PredictionRecord } from '../src/types.js';
 
 const origTmpDir = process.env.TMPDIR;
 const origTemp = process.env.TEMP;
@@ -337,4 +338,129 @@ test('CLI entrypoint executes non-watch commands and exits cleanly with code 0',
     { encoding: 'utf8' }
   );
   assert.match(exportCliOut, /review-prompt\.txt/);
+});
+
+test('runDraft quick mode normalizes quantiles, runCollect scores order-independently without stale overwrite, and interactive cancel exits cleanly', async () => {
+  // 1) Quick mode normalizes out-of-order/partial quantiles so stateCheck stays valid
+  const qDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-quick-draft-'));
+  const qStateDir = path.join(qDir, 'state');
+  initStateDir(qStateDir, ['x-en']);
+  const quickRes = await runDraft({
+    stateDir: qStateDir,
+    lane: 'x-en',
+    platform: 'x',
+    mode: 'quick',
+    hook_text: 'Quick thought',
+    p10: 50,
+    p50: 10,
+    p90: 40
+  });
+  assert.equal(quickRes.ok, true);
+  assert.ok(quickRes.prediction);
+  assert.ok(quickRes.prediction.p10 <= quickRes.prediction.p50);
+  assert.ok(quickRes.prediction.p50 <= quickRes.prediction.p90);
+  assert.equal(stateCheck(qStateDir, ['x-en']).ok, true);
+
+  // 2) Batch order-independent scoring & no overwrite of matchedPred.result on duplicate collect
+  const makeSnap = (id: string, likes: number, bucket = '6h', at = '2026-12-03T06:00:00Z') => ({
+    id,
+    url: `https://x.com/u/${id}`,
+    posted_at: '2026-12-03T00:00:00Z',
+    format: 'text',
+    hook_text: `Post ${id}`,
+    snapshot: {
+      at,
+      window_bucket: bucket,
+      impressions: 500,
+      likes,
+      replies: 0,
+      reposts: 0,
+      kpi: { name: 'likes', value: likes }
+    }
+  });
+
+  const dirForward = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-order-fwd-'));
+  const stateFwd = path.join(dirForward, 'state');
+  initStateDir(stateFwd, ['x-en']);
+  await runCollect({
+    stateDir: stateFwd,
+    lane: 'x-en',
+    manualInput: [makeSnap('a', 30), makeSnap('b', 30), makeSnap('c', 30), makeSnap('d', 100)],
+    nowIso: '2026-12-03T08:00:00Z'
+  });
+
+  const dirReverse = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-order-rev-'));
+  const stateRev = path.join(dirReverse, 'state');
+  initStateDir(stateRev, ['x-en']);
+  await runCollect({
+    stateDir: stateRev,
+    lane: 'x-en',
+    manualInput: [makeSnap('d', 100), makeSnap('c', 30), makeSnap('b', 30), makeSnap('a', 30)],
+    nowIso: '2026-12-03T08:00:00Z'
+  });
+
+  const qFwd = readJsonl<PendingReviewItem>(path.join(stateFwd, 'queue/pending-review.jsonl')).map((q) => `${q.post_id}:${q.reason}`).sort();
+  const qRev = readJsonl<PendingReviewItem>(path.join(stateRev, 'queue/pending-review.jsonl')).map((q) => `${q.post_id}:${q.reason}`).sort();
+  assert.deepEqual(qFwd, qRev);
+  assert.deepEqual(qFwd, ['d:win_outlier']);
+
+  // Multi-window out-of-order [24h, 6h] stores latest snapshot result and does not overwrite on repeat collect
+  const resDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-result-latest-'));
+  const resState = path.join(resDir, 'state');
+  initStateDir(resState, ['x-en']);
+  await runDraft({
+    stateDir: resState,
+    lane: 'x-en',
+    platform: 'x',
+    mode: 'regular',
+    hook_text: 'Post multi',
+    hypothesis: 'h',
+    p10: 10,
+    p50: 25,
+    p90: 60,
+    kill_condition: 'impressions < 300'
+  });
+  await runCollect({
+    stateDir: resState,
+    lane: 'x-en',
+    manualInput: [
+      makeSnap('multi', 42, '24h', '2026-12-04T00:00:00Z'),
+      makeSnap('multi', 4, '6h', '2026-12-03T06:00:00Z')
+    ],
+    nowIso: '2026-12-04T01:00:00Z'
+  });
+  const firstPred = readJsonl<PredictionRecord>(path.join(resState, 'ledger/x-en/predictions.jsonl'))[0];
+  assert.equal(firstPred.result?.actual, 42);
+  assert.equal(firstPred.result?.recorded_at, '2026-12-04T01:00:00Z');
+
+  await runCollect({
+    stateDir: resState,
+    lane: 'x-en',
+    manualInput: [makeSnap('multi', 4, '6h', '2026-12-03T06:00:00Z')],
+    nowIso: '2026-12-05T01:00:00Z'
+  });
+  const secondPred = readJsonl<PredictionRecord>(path.join(resState, 'ledger/x-en/predictions.jsonl'))[0];
+  assert.equal(secondPred.result?.recorded_at, '2026-12-04T01:00:00Z');
+
+  // 3) Interactive draft menu cancel at p10/p50/p90 returns 0 cleanly without TypeError
+  const wsCancel = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-cancel-'));
+  await runInit({ workspace: wsCancel, nonInteractive: true });
+  const CANCEL = Symbol('cancel');
+  let step = 0;
+  const code = await runInteractiveMenu({
+    workspace: wsCancel,
+    prompter: {
+      intro: () => {},
+      note: () => {},
+      outro: () => {},
+      select: (async () => 'draft') as InteractivePrompter['select'],
+      text: async () => {
+        step++;
+        if (step <= 2) return 'text value';
+        return CANCEL as unknown as string; // Cancel at p10 prompt
+      },
+      isCancel: (v): v is symbol => v === CANCEL
+    }
+  });
+  assert.equal(code, 0);
 });

@@ -7,6 +7,9 @@ import path from 'node:path';
 import { parseReviewOutput, buildReviewPrompt } from '../src/llm/contract.js';
 import { detectAvailableCliAdapters, createLlmAdapter } from '../src/llm/adapters.js';
 import { runReview } from '../src/commands/review.js';
+import { saveConfig } from '../src/core/config.js';
+import { saveCredentials } from '../src/core/credentials.js';
+import { resolveCrealoopPaths } from '../src/core/paths.js';
 import {
   appendJsonl,
   initStateDir,
@@ -18,6 +21,7 @@ import {
 import type {
   CrealoopConfig,
   CrealoopCredentials,
+  HealthState,
   LlmAdapter,
   PendingReviewItem,
   PlaybookRule,
@@ -432,4 +436,170 @@ test('runReview supports --dry-run-prompt, --export-prompt/--apply, E3 proposal 
   assert.equal(doneQueue[0].status, 'done');
   assert.ok(fs.existsSync(path.join(memRoot, '02_Areas/01_SNS-Growth/00_Dashboard.md')));
   assert.equal(stateCheck(stateDir, ['x-en']).ok, true);
+});
+
+test('runReview forwards profileName for LLM selection, validates lane against traversal/unknown lanes, and resets review_failed health on success', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-review-fixes-'));
+  const ws = path.join(root, 'ws');
+  const paths = resolveCrealoopPaths({ workspace: ws });
+  const stateDir = paths.stateDir;
+  const memRoot = path.join(root, 'memory');
+  initStateDir(stateDir, ['x-en']);
+
+  const validOutput = {
+    bottleneck: 'Stop',
+    peak_moment: '0:01',
+    deltas: ['d1'],
+    rule_updates: [{ action: 'add', statement: 'Rule from work profile', lane: 'x-en' }],
+    anti_pattern_updates: [],
+    ab_drafts: ['a'],
+    new_predictions: [],
+    five_line_log: 'l1\nl2\nl3\nl4\nl5'
+  };
+
+  let hitWorkServer = 0;
+  const server = http.createServer((_req, res) => {
+    hitWorkServer++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { content: JSON.stringify(validOutput) } }]
+      })
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  try {
+    const cfg: CrealoopConfig = {
+      locale: 'en',
+      active_profile: 'default',
+      profiles: {
+        default: {
+          lanes: { 'x-en': { platform: 'x', kpi: 'likes' } },
+          memory_root: memRoot,
+          state_dir: stateDir,
+          llm: { mode: 'none' }
+        },
+        work: {
+          lanes: { 'x-en': { platform: 'x', kpi: 'likes' } },
+          memory_root: memRoot,
+          state_dir: stateDir,
+          llm: {
+            mode: 'api',
+            provider: 'openai-compatible',
+            model: 'work-model',
+            base_url: `http://127.0.0.1:${port}/v1`
+          }
+        }
+      }
+    };
+    saveConfig(paths.configPath, cfg);
+    saveCredentials(paths.credentialsPath, {});
+
+    // Seed review_failed health with existing consecutive_parser_failures: 2
+    fs.writeFileSync(
+      path.join(stateDir, 'queue/health.json'),
+      JSON.stringify({
+        status: 'review_failed',
+        consecutive_parser_failures: 2,
+        last_error: 'previous parse error',
+        updated_at: '2026-12-02T00:00:00Z'
+      })
+    );
+
+    const item: PendingReviewItem = {
+      id: 'rev-profile-1',
+      lane: 'x-en',
+      post_id: 'p1',
+      reason: 'miss',
+      status: 'pending',
+      created_at: '2026-12-03T00:00:00Z',
+      window_bucket: '6h',
+      summary: 'Miss summary'
+    };
+    appendJsonl(path.join(stateDir, 'queue/pending-review.jsonl'), item);
+
+    // 1) profileName: 'work' selects work profile's LLM instead of default ('none'),
+    // and resets health.status from 'review_failed' -> 'ok' while preserving consecutive_parser_failures
+    const res = await runReview({
+      stateDir,
+      memoryRoot: memRoot,
+      lanes: ['x-en'],
+      profileName: 'work',
+      config: cfg,
+      credentials: {},
+      mode: 'auto'
+    });
+    assert.equal(res.ok, true);
+    assert.equal(hitWorkServer, 1);
+
+    const healthAfter = JSON.parse(
+      fs.readFileSync(path.join(stateDir, 'queue/health.json'), 'utf8')
+    ) as HealthState;
+    assert.equal(healthAfter.status, 'ok');
+    assert.equal(healthAfter.consecutive_parser_failures, 2);
+    assert.equal(healthAfter.last_error, undefined);
+
+    // 2) Reject path traversal and unknown lane in parseReviewOutput and runReview
+    assert.throws(
+      () =>
+        parseReviewOutput(
+          JSON.stringify({
+            ...validOutput,
+            rule_updates: [{ action: 'add', statement: 'evil', lane: '../../outside' }]
+          })
+        ),
+      /ReviewOutput|lane/i
+    );
+
+    const badApplyFile = path.join(root, 'bad-lane.json');
+    fs.writeFileSync(
+      badApplyFile,
+      JSON.stringify({
+        ...validOutput,
+        rule_updates: [{ action: 'add', statement: 'unknown lane', lane: 'not-configured' }]
+      })
+    );
+    await assert.rejects(
+      () =>
+        runReview({
+          stateDir,
+          memoryRoot: memRoot,
+          lanes: ['x-en'],
+          applyPath: badApplyFile
+        }),
+      /target lane/i
+    );
+    assert.equal(fs.existsSync(path.join(stateDir, 'playbook/not-configured')), false);
+
+    // Unknown lane returned by LLM in auto mode triggers rollback & marks item failed
+    appendJsonl(path.join(stateDir, 'queue/pending-review.jsonl'), {
+      ...item,
+      id: 'rev-bad-lane'
+    });
+    const badLaneLlm: LlmAdapter = {
+      id: 'bad-lane',
+      kind: 'cli',
+      isAvailable: async () => true,
+      complete: async () =>
+        JSON.stringify({
+          ...validOutput,
+          rule_updates: [{ action: 'add', statement: 'unknown lane', lane: 'ghost-lane' }]
+        })
+    };
+    const badAutoRes = await runReview({
+      stateDir,
+      memoryRoot: memRoot,
+      lanes: ['x-en'],
+      mode: 'auto',
+      llmAdapter: badLaneLlm
+    });
+    assert.equal(badAutoRes.ok, false);
+    assert.equal(badAutoRes.rolledBack, true);
+    assert.equal(fs.existsSync(path.join(stateDir, 'playbook/ghost-lane')), false);
+  } finally {
+    server.close();
+  }
 });
