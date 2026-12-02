@@ -12,11 +12,10 @@ const REDACTION_RULES: Array<[RegExp, string]> = [
   [/\bAIza[A-Za-z0-9_-]{10,}/g, '[REDACTED_KEY]'],
   [/\bya29\.[A-Za-z0-9_.-]{10,}/g, '[REDACTED_KEY]'],
   [/\bgh[pousr]_[A-Za-z0-9]{10,}/g, '[REDACTED_KEY]'],
-  // POSIX and Windows user home paths
+  // POSIX and Windows user home paths (including JSON-escaped backslashes)
   [/(\/home\/)([^/\s'":;,)]+)/g, '$1[REDACTED_USER]'],
   [/(\/Users\/)([^/\s'":;,)]+)/g, '$1[REDACTED_USER]'],
-  [/([A-Za-z]:\\Users\\)([^\\\s'":;,)]+)/gi, '$1[REDACTED_USER]'],
-  [/([A-Za-z]:\/Users\/)([^/\s'":;,)]+)/gi, '$1[REDACTED_USER]'],
+  [/([A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/))([^\\/\s'":;,)\]}]+)/gi, '$1[REDACTED_USER]'],
   // Email addresses
   [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]'],
   // Phone numbers (requires 4-digit final group to avoid false positives on YYYY-MM-DD dates)

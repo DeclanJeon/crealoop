@@ -328,6 +328,104 @@ test('runGuidedYouTubeOAuth executes Downloads watcher + PKCE callback + token e
   assert.match(sampleAuthUrl, /youtube\.readonly/);
 });
 
+test('runGuidedYouTubeOAuth keeps GCP dataApi and analyticsApi tabs open until watchDownloadsClientSecret resolves', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-oauth-tabs-ws-'));
+  const dlDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-oauth-tabs-dl-'));
+  const initRes = await runInit({
+    workspace: ws,
+    lanes: { 'yt-en': { platform: 'youtube' } },
+    nonInteractive: true
+  });
+
+  const openedTabs: string[] = [];
+  const closedTabs = new Set<string>();
+  let closedBeforeSecretWritten: string[] = [];
+
+  const mockDriver = {
+    kind: 'cdp',
+    withTempPage: async (url: string, fn: (p: BrowserPage) => Promise<any>) => {
+      openedTabs.push(url);
+      try {
+        if (url.startsWith('https://accounts.google.com/o/oauth2/v2/auth')) {
+          const parsed = new URL(url);
+          const redirectUri = parsed.searchParams.get('redirect_uri')!;
+          const state = parsed.searchParams.get('state')!;
+          await fetch(`${redirectUri}?state=${encodeURIComponent(state)}&code=google_auth_code_tabs`);
+        }
+        return await fn({} as BrowserPage);
+      } finally {
+        closedTabs.add(url);
+      }
+    },
+    onJsonResponse: () => () => {},
+    waitForLoggedIn: async () => true
+  } as unknown as BrowserDriver;
+
+  setTimeout(() => {
+    closedBeforeSecretWritten = Array.from(closedTabs);
+    fs.writeFileSync(
+      path.join(dlDir, 'client_secret_tabs.apps.googleusercontent.com.json'),
+      JSON.stringify({
+        installed: {
+          client_id: 'tabs-client-id',
+          client_secret: 'tabs-client-secret'
+        }
+      })
+    );
+  }, 60);
+
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url === 'https://oauth2.googleapis.com/token') {
+      return new Response(
+        JSON.stringify({
+          access_token: 'ya29.tabs-access',
+          refresh_token: '1//tabs-refresh',
+          expires_in: 3600
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    if (url.startsWith('https://www.googleapis.com/youtube/v3/channels')) {
+      return new Response(
+        JSON.stringify({ items: [{ id: 'UCtabs1', snippet: { title: 'Tabs Brand' } }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+
+  const oauthRes = await runGuidedYouTubeOAuth({
+    credentialsPath: initRes.credentialsPath,
+    configPath: initRes.configPath,
+    downloadsDir: dlDir,
+    driver: mockDriver,
+    callbackPort: 19339,
+    timeoutMs: 3000,
+    fetchImpl: mockFetch
+  });
+
+  assert.equal(oauthRes.ok, true);
+  assert.ok(openedTabs.some((u) => u.includes('youtube.googleapis.com')));
+  assert.ok(openedTabs.some((u) => u.includes('youtubeanalytics.googleapis.com')));
+  assert.ok(openedTabs.some((u) => u.includes('/apis/credentials')));
+  assert.equal(
+    closedBeforeSecretWritten.some((u) => u.includes('youtube.googleapis.com')),
+    false,
+    'dataApi tab must NOT close before client_secret_*.json arrives'
+  );
+  assert.equal(
+    closedBeforeSecretWritten.some((u) => u.includes('youtubeanalytics.googleapis.com')),
+    false,
+    'analyticsApi tab must NOT close before client_secret_*.json arrives'
+  );
+  assert.ok(closedTabs.has('https://console.cloud.google.com/apis/library/youtube.googleapis.com'));
+  assert.ok(
+    closedTabs.has('https://console.cloud.google.com/apis/library/youtubeanalytics.googleapis.com')
+  );
+  assert.ok(closedTabs.has('https://console.cloud.google.com/apis/credentials'));
+});
+
 test('runAuth and CLI auth subcommand handle repair and --api token verification', async () => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-cmd-auth-'));
   const initRes = await runInit({

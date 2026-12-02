@@ -1231,3 +1231,82 @@ test('YouTube API mode returns parser_error on malformed .items and rejects miss
   assert.equal(brandCollect.status, 'ok');
   assert.deepEqual(brandCollect.posts, []);
 });
+
+test('multi-lane runCollect preserves affected_platforms and non-ok status when another platform succeeds', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-multi-lane-health-'));
+  try {
+    const stateDir = path.join(dir, 'state');
+    initStateDir(stateDir, ['yt-en', 'x-en']);
+
+    // Lane 1 (youtube) fails with auth_expired
+    const { driver: ytAuthDriver } = createMockDriver({
+      url: 'https://accounts.google.com/v3/signin',
+      title: 'Sign in - Google Accounts',
+      bodyText: 'Sign in to continue to YouTube Studio'
+    });
+    const ytRes = await runCollect({
+      stateDir,
+      lane: 'yt-en',
+      laneConfig: { platform: 'youtube' },
+      provider: new YouTubeProvider({ settleMs: 0 }),
+      driver: ytAuthDriver
+    });
+    assert.equal(ytRes.ok, false);
+    assert.equal(ytRes.status, 'auth_expired');
+
+    // Lane 2 (x) succeeds
+    const { driver: xOkDriver } = createMockDriver({
+      url: 'https://x.com/i/account_analytics/content',
+      title: 'Post analytics / X',
+      jsonResponses: [
+        {
+          url: 'https://x.com/i/api/graphql/UserTweets',
+          data: { tweets: [] }
+        }
+      ]
+    });
+    const xRes = await runCollect({
+      stateDir,
+      lane: 'x-en',
+      laneConfig: { platform: 'x' },
+      provider: new XProvider({ settleMs: 0 }),
+      driver: xOkDriver
+    });
+    assert.equal(xRes.ok, true);
+
+    const healthMid = JSON.parse(
+      fs.readFileSync(path.join(stateDir, 'queue', 'health.json'), 'utf8')
+    ) as HealthState;
+    assert.equal(healthMid.status, 'auth_expired');
+    assert.deepEqual(healthMid.affected_platforms, ['youtube']);
+
+    // Once Lane 1 (youtube) recovers, affected_platforms empties and status resets to ok
+    const { driver: ytOkDriver } = createMockDriver({
+      url: 'https://studio.youtube.com/channel/UC123',
+      title: 'Channel analytics',
+      jsonResponses: [
+        {
+          url: 'https://studio.youtube.com/youtubei/v1/creator/list_videos',
+          data: { videos: [] }
+        }
+      ]
+    });
+    const ytRecover = await runCollect({
+      stateDir,
+      lane: 'yt-en',
+      laneConfig: { platform: 'youtube' },
+      provider: new YouTubeProvider({ settleMs: 0 }),
+      driver: ytOkDriver
+    });
+    assert.equal(ytRecover.ok, true);
+
+    const healthAfter = JSON.parse(
+      fs.readFileSync(path.join(stateDir, 'queue', 'health.json'), 'utf8')
+    ) as HealthState;
+    assert.equal(healthAfter.status, 'ok');
+    assert.equal(healthAfter.consecutive_parser_failures, 0);
+    assert.equal(healthAfter.affected_platforms, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

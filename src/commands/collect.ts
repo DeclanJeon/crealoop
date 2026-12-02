@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createBrowserDriver, type BrowserDriver } from '../browser/driver.js';
+import { resolveSecretValue } from '../core/credentials.js';
 import { acquireStateLock, isPaused } from '../core/lock.js';
 import { expireStalePredictions, matchDraftPrediction } from '../core/matching.js';
 import { applyCircuitBreaker, evaluateLatestSnapshot } from '../core/scorer.js';
@@ -22,6 +24,7 @@ import type {
   PendingReviewItem,
   PlatformId,
   PredictionRecord,
+  ProfileConfig,
   ProviderAdapter
 } from '../types.js';
 
@@ -65,6 +68,105 @@ function inferPlatformFromLane(lane: string): PlatformId {
   if (lower.includes('linkedin')) return 'linkedin';
   if (lower.includes('facebook') || lower.startsWith('fb')) return 'facebook';
   return 'custom';
+}
+
+function hasApiTokenForPlatform(
+  platform: PlatformId,
+  creds: CrealoopCredentials,
+  env?: NodeJS.ProcessEnv
+): boolean {
+  switch (platform) {
+    case 'youtube':
+      return Boolean(resolveSecretValue(creds.youtube?.access_token ?? '', env));
+    case 'instagram':
+      return Boolean(resolveSecretValue(creds.instagram?.access_token ?? '', env));
+    case 'x':
+      return Boolean(
+        resolveSecretValue(creds.x?.oauth_token ?? '', env) ||
+          resolveSecretValue(creds.x?.bearer_token ?? '', env)
+      );
+    case 'threads':
+      return Boolean(resolveSecretValue(creds.threads?.access_token ?? '', env));
+    default:
+      return false;
+  }
+}
+
+function laneNeedsBrowserDriver(
+  lane: string,
+  laneConfig: LaneConfig | undefined,
+  credentials: CrealoopCredentials,
+  env?: NodeJS.ProcessEnv
+): boolean {
+  if (laneConfig?.enabled === false) return false;
+  const platform = laneConfig?.platform ?? inferPlatformFromLane(lane);
+  const provider = getProvider(platform);
+  if (!provider || !provider.authModes.includes('browser')) {
+    return false;
+  }
+  return !hasApiTokenForPlatform(platform, credentials, env);
+}
+
+/** Options for `withCollectBrowserDriver()`. */
+export interface CollectBrowserDriverOptions {
+  lanes: Array<{ lane: string; laneConfig?: LaneConfig }>;
+  credentials: CrealoopCredentials;
+  profile: ProfileConfig;
+  browserProfileDir: string;
+  csvPath?: string;
+  manualInput?: unknown;
+  pauseFilePath?: string;
+  browserDriver?: BrowserDriver;
+  createBrowserDriverImpl?: typeof createBrowserDriver;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Instantiate and dispose a `BrowserDriver` around one or more `runCollect()` calls
+ * when any target non-manual/non-csv lane requires browser collection.
+ */
+export async function withCollectBrowserDriver<T>(
+  opts: CollectBrowserDriverOptions,
+  fn: (driver: BrowserDriver | undefined) => Promise<T>
+): Promise<T> {
+  if ((opts.pauseFilePath && isPaused(opts.pauseFilePath)) || opts.csvPath || opts.manualInput) {
+    return fn(undefined);
+  }
+
+  const needsBrowser = opts.lanes.some(({ lane, laneConfig }) =>
+    laneNeedsBrowserDriver(lane, laneConfig, opts.credentials, opts.env)
+  );
+  if (!needsBrowser) {
+    return fn(undefined);
+  }
+
+  if (opts.browserDriver) {
+    return fn(opts.browserDriver);
+  }
+
+  const factory = opts.createBrowserDriverImpl ?? createBrowserDriver;
+  let driver: BrowserDriver | undefined;
+  let ownsDriver = false;
+  try {
+    driver = await factory(opts.profile.browser_driver ?? 'auto', {
+      profileDir: opts.browserProfileDir,
+      autoLaunch: true,
+      ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.platform ? { platform: opts.platform } : {})
+    });
+    ownsDriver = true;
+  } catch {
+    driver = undefined;
+  }
+
+  try {
+    return await fn(driver);
+  } finally {
+    if (ownsDriver && driver && typeof driver.close === 'function') {
+      await driver.close();
+    }
+  }
 }
 
 function pickLatestSnapshot(
@@ -189,7 +291,12 @@ export async function runCollect(opts: CollectOptions): Promise<CollectResult> {
     });
 
     if (collectRes.status !== 'ok') {
-      const nextHealth = applyCircuitBreaker(currentHealth, collectRes.status, collectRes.error);
+      const nextHealth = applyCircuitBreaker(
+        currentHealth,
+        collectRes.status,
+        collectRes.error,
+        laneConfig.platform
+      );
       if (!opts.dryRun) {
         writeHealth(healthPath, nextHealth);
       }
@@ -352,7 +459,10 @@ export async function runCollect(opts: CollectOptions): Promise<CollectResult> {
       writeJsonl(predsPath, allPreds);
     }
 
-    writeHealth(healthPath, applyCircuitBreaker(currentHealth, 'ok'));
+    writeHealth(
+      healthPath,
+      applyCircuitBreaker(currentHealth, 'ok', undefined, laneConfig.platform)
+    );
 
     return {
       ok: true,

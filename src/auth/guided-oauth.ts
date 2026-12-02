@@ -719,29 +719,24 @@ export async function runGuidedYouTubeOAuth(
     const watchPromise = watchDownloadsClientSecret(downloadsDir, timeoutMs, watchAbort.signal);
     watchPromise.catch(() => {});
 
-    const openLink = async (url: string) => {
-      if (opts.openUrl) {
-        await opts.openUrl(url);
-      } else if (opts.driver) {
-        await opts.driver.withTempPage(url, async () => {});
-      }
-    };
-
     let imported: OAuthClientCredentials;
     try {
       opts.onStatus?.(
         `Enable YouTube Data API v3 & Analytics API, then download OAuth client JSON to ${downloadsDir}`
       );
-      await openLink(GCP_YOUTUBE_DEEP_LINKS.dataApi);
-      await openLink(GCP_YOUTUBE_DEEP_LINKS.analyticsApi);
 
       if (opts.openUrl) {
+        await opts.openUrl(GCP_YOUTUBE_DEEP_LINKS.dataApi);
+        await opts.openUrl(GCP_YOUTUBE_DEEP_LINKS.analyticsApi);
         await opts.openUrl(GCP_YOUTUBE_DEEP_LINKS.credentials);
         imported = await watchPromise;
       } else if (opts.driver) {
-        imported = await opts.driver.withTempPage(
-          GCP_YOUTUBE_DEEP_LINKS.credentials,
-          async () => watchPromise
+        const driver = opts.driver;
+        // Keep dataApi, analyticsApi, and credentials tabs open while awaiting client_secret_*.json.
+        imported = await driver.withTempPage(GCP_YOUTUBE_DEEP_LINKS.dataApi, async () =>
+          driver.withTempPage(GCP_YOUTUBE_DEEP_LINKS.analyticsApi, async () =>
+            driver.withTempPage(GCP_YOUTUBE_DEEP_LINKS.credentials, async () => watchPromise)
+          )
         );
       } else {
         imported = await watchPromise;

@@ -190,6 +190,69 @@ test('evaluateLatestSnapshot uses latest snapshot only and flags undersampled, m
   assert.equal(evaluateLatestSnapshot(highSnap, null, 15, 300), 'win_outlier');
 });
 
+test('evaluateLatestSnapshot allows YouTube views >= 300 fallback when impressions < minSample', () => {
+  const ytOkSnap = [
+    {
+      id: 'yt-1',
+      platform: 'youtube',
+      snapshot: {
+        at: '2026-12-03T06:00:00Z',
+        impressions: 0,
+        views: 500,
+        kpi: { name: 'views', value: 500 }
+      }
+    }
+  ] as unknown as NormalizedPostSnapshot[];
+  assert.equal(
+    evaluateLatestSnapshot(ytOkSnap, { p10: 200, p50: 500, p90: 900 } as PredictionRecord, 450, 1000),
+    'ok'
+  );
+  assert.equal(
+    evaluateLatestSnapshot(ytOkSnap, { p10: 600, p50: 800, p90: 1200 } as PredictionRecord, 450, 1000),
+    'miss'
+  );
+  assert.equal(
+    evaluateLatestSnapshot(ytOkSnap, { p10: 100, p50: 250, p90: 400 } as PredictionRecord, 450, 1000),
+    'win_outlier'
+  );
+
+  // Below 300 views and below minSample impressions still flags miss
+  const ytUnderSnap = [
+    {
+      id: 'yt-2',
+      platform: 'youtube',
+      snapshot: {
+        at: '2026-12-03T06:00:00Z',
+        impressions: 0,
+        views: 250,
+        kpi: { name: 'views', value: 250 }
+      }
+    }
+  ] as unknown as NormalizedPostSnapshot[];
+  assert.equal(
+    evaluateLatestSnapshot(ytUnderSnap, { p10: 100, p50: 200, p90: 400 } as PredictionRecord, 200, 1000),
+    'miss'
+  );
+
+  // Non-YouTube platform does not bypass impressions < minSample via views
+  const nonYtSnap = [
+    {
+      id: 'x-1',
+      platform: 'x',
+      snapshot: {
+        at: '2026-12-03T06:00:00Z',
+        impressions: 0,
+        views: 500,
+        kpi: { name: 'views', value: 500 }
+      }
+    }
+  ] as unknown as NormalizedPostSnapshot[];
+  assert.equal(
+    evaluateLatestSnapshot(nonYtSnap, { p10: 200, p50: 500, p90: 900 } as PredictionRecord, 450, 1000),
+    'miss'
+  );
+});
+
 test('applyCircuitBreaker ignores auth_expired and cdp_offline for parser_error count and trips at 3', () => {
   let h: HealthState = { status: 'ok', consecutive_parser_failures: 2, updated_at: '' };
   h = applyCircuitBreaker(h, 'auth_expired', 'login needed');
@@ -209,6 +272,29 @@ test('applyCircuitBreaker ignores auth_expired and cdp_offline for parser_error 
   assert.equal(h.consecutive_parser_failures, 0);
   assert.equal(h.status, 'ok');
   assert.equal(h.last_error, undefined);
+
+  // Per-platform affected_platforms tracking
+  let mh: HealthState = { status: 'ok', consecutive_parser_failures: 0, updated_at: '' };
+  mh = applyCircuitBreaker(mh, 'auth_expired', 'yt expired', 'youtube');
+  assert.equal(mh.status, 'auth_expired');
+  assert.deepEqual(mh.affected_platforms, ['youtube']);
+
+  mh = applyCircuitBreaker(mh, 'parser_error', 'ig dom broken', 'instagram');
+  assert.equal(mh.status, 'parser_error');
+  assert.equal(mh.consecutive_parser_failures, 1);
+  assert.deepEqual(mh.affected_platforms, ['youtube', 'instagram']);
+
+  // Recovering instagram leaves youtube failing and preserves status & failure count
+  mh = applyCircuitBreaker(mh, 'ok', undefined, 'instagram');
+  assert.equal(mh.status, 'parser_error');
+  assert.equal(mh.consecutive_parser_failures, 1);
+  assert.deepEqual(mh.affected_platforms, ['youtube']);
+
+  // Recovering youtube empties affected_platforms and resets health to ok
+  mh = applyCircuitBreaker(mh, 'ok', undefined, 'youtube');
+  assert.equal(mh.status, 'ok');
+  assert.equal(mh.consecutive_parser_failures, 0);
+  assert.equal(mh.affected_platforms, undefined);
 });
 
 test('evaluateEvidenceGrade enforces E0, E1, E2, and E3 criteria', () => {

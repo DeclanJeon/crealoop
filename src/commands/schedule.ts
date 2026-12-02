@@ -15,8 +15,9 @@ import {
   type SchedulerDriver,
   type WatchLoopResult
 } from '../scheduler/index.js';
+import type { BrowserDriver, createBrowserDriver } from '../browser/driver.js';
 import type { Locale } from '../types.js';
-import { runCollect } from './collect.js';
+import { runCollect, withCollectBrowserDriver } from './collect.js';
 import { runMemory } from './memory.js';
 import { runReview } from './review.js';
 
@@ -41,6 +42,9 @@ export interface RunScheduleOptions {
   platform?: NodeJS.Platform;
   execSyncImpl?: (command: string) => string;
   onLog?: (message: string) => void;
+  browserDriver?: BrowserDriver;
+  createBrowserDriverImpl?: typeof createBrowserDriver;
+  runCollectImpl?: typeof runCollect;
 }
 
 /** Structured result returned by `runSchedule()`. */
@@ -93,17 +97,38 @@ export async function runSchedule(opts: RunScheduleOptions = {}): Promise<RunSch
         const profile = getActiveProfile(cfg, opts.profileName);
         const stateDir = profile.state_dir ?? paths.stateDir;
         const creds = loadCredentials(paths.credentialsPath);
-        for (const lane of Object.keys(profile.lanes)) {
-          if (profile.lanes[lane]?.enabled === false) continue;
-          await runCollect({
-            stateDir,
-            lane,
-            laneConfig: profile.lanes[lane],
+        const activeLanes = Object.keys(profile.lanes).filter(
+          (lane) => profile.lanes[lane]?.enabled !== false
+        );
+        if (activeLanes.length === 0) return;
+
+        const collectFn = opts.runCollectImpl ?? runCollect;
+        await withCollectBrowserDriver(
+          {
+            lanes: activeLanes.map((lane) => ({ lane, laneConfig: profile.lanes[lane] })),
             credentials: creds,
+            profile,
+            browserProfileDir: paths.browserProfileDir,
             pauseFilePath: paths.pauseFilePath,
-            locale
-          });
-        }
+            browserDriver: opts.browserDriver,
+            createBrowserDriverImpl: opts.createBrowserDriverImpl,
+            env,
+            platform
+          },
+          async (driver) => {
+            for (const lane of activeLanes) {
+              await collectFn({
+                stateDir,
+                lane,
+                laneConfig: profile.lanes[lane],
+                credentials: creds,
+                driver,
+                pauseFilePath: paths.pauseFilePath,
+                locale
+              });
+            }
+          }
+        );
       },
       onReview: async () => {
         if (!fs.existsSync(paths.configPath)) return;

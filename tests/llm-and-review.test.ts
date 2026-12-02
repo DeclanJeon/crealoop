@@ -91,8 +91,10 @@ test('buildReviewPrompt redacts secrets and home paths before LLM dispatch', () 
   );
   assert.doesNotMatch(
     prompt,
-    /sk-proj-secret123456|my-secret-token-9999|\/home\/alice|C:\\Users\\bob|alice@example\.com/
+    /sk-proj-secret123456|my-secret-token-9999|\/home\/alice|C:\\Users\\bob|C:\\\\Users\\\\bob|alice@example\.com/
   );
+  assert.doesNotMatch(prompt, /bob/i);
+  assert.doesNotMatch(prompt, /C:\\\\Users\\\\bob/i);
   assert.match(prompt, /ReviewOutput|bottleneck/);
 
   const koPrompt = buildReviewPrompt({ lane: 'x-ko' }, 'ko');

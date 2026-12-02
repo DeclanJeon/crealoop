@@ -80,6 +80,16 @@ test('redactText scrubs API keys, emails, phones, POSIX and Windows user paths',
     /sk-proj-abc1234567890|sk-ant-api03-xyz987654|AIzaSyDummyKey1234567890|ya29\.a0AfH6SMDummyToken12345|ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456|eyJhbGciOiJIUzI1NiJ9|tok_secret_9876|a@b\.com|010-1234-5678|\/home\/alice|\/Users\/bob|C:\\Users\\carol/
   );
   assert.match(out, /2026-12-03/);
+
+  const jsonEscaped = JSON.stringify({
+    winPath: 'C:\\Users\\carol\\notes',
+    fwdPath: 'C:/Users/bob/docs',
+    drivePath: 'D:\\Users\\carol\\secret.txt'
+  });
+  const redactedJson = redactText(jsonEscaped);
+  assert.doesNotMatch(redactedJson, /carol|bob/i);
+  assert.doesNotMatch(redactedJson, /C:\\\\Users\\\\carol|C:\/Users\/bob|D:\\\\Users\\\\carol/i);
+  assert.match(redactedJson, /\[REDACTED_USER\]/);
 });
 
 test('redactText preserves ordinary English prose using the word bearer', () => {

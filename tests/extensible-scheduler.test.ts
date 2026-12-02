@@ -16,6 +16,11 @@ import { runSchedule } from '../src/commands/schedule.js';
 import { runInit } from '../src/commands/init.js';
 import { runCli } from '../src/cli.js';
 import { loadConfig } from '../src/core/config.js';
+import { resolveCrealoopPaths } from '../src/core/paths.js';
+import { registerProvider } from '../src/providers/registry.js';
+import { xProvider } from '../src/providers/x.js';
+import type { BrowserDriver } from '../src/browser/driver.js';
+import type { BrowserDriverKind, ProviderAdapter } from '../src/types.js';
 
 function makeTmpDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -303,7 +308,7 @@ test('crealoop provider and schedule commands work through CLI and runSchedule/r
 test('crealoop schedule watch stays running without immediate process.exit(0) until SIGTERM', async () => {
   const ws = makeTmpDir('crealoop-watch-proc-');
   try {
-    await runInit({ workspace: ws, nonInteractive: true });
+    await runInit({ workspace: ws, lanes: { 'tt-watch': { platform: 'tiktok' } }, nonInteractive: true });
     const cliEntry = path.resolve('dist-test/src/cli.js');
     const child = spawn(
       process.execPath,
@@ -338,6 +343,74 @@ test('crealoop schedule watch stays running without immediate process.exit(0) un
     });
     assert.equal(exitCode, 0);
   } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('runSchedule watch onCollect wires BrowserDriver into runCollect and closes it in finally', async () => {
+  const ws = makeTmpDir('crealoop-watch-driver-');
+  const paths = resolveCrealoopPaths({ workspace: ws });
+  const receivedDrivers: unknown[] = [];
+  const driverCalls: Array<{ kind?: BrowserDriverKind; profileDir?: string; autoLaunch?: boolean }> = [];
+  let closedCount = 0;
+
+  const fakeDriver: BrowserDriver = {
+    kind: 'cdp',
+    withTempPage: async (_url, fn) => fn({} as any),
+    onJsonResponse: () => () => {},
+    waitForLoggedIn: async () => true,
+    close: async () => {
+      closedCount++;
+    }
+  };
+
+  const spyXProvider: ProviderAdapter = {
+    id: xProvider.id,
+    tier: xProvider.tier,
+    authModes: xProvider.authModes,
+    defaultWindowHours: xProvider.defaultWindowHours,
+    defaultMinSample: xProvider.defaultMinSample,
+    verifyAuth: (ctx) => xProvider.verifyAuth(ctx),
+    fetchOutliers: (ctx) => xProvider.fetchOutliers(ctx),
+    collectOwnPosts: async (ctx) => {
+      receivedDrivers.push(ctx.driver);
+      return { status: 'ok', posts: [] };
+    }
+  };
+
+  registerProvider(spyXProvider);
+  try {
+    await runInit({
+      workspace: ws,
+      lanes: { 'x-en': { platform: 'x', kpi: 'likes' } },
+      browserDriver: 'cdp',
+      nonInteractive: true
+    });
+
+    const controller = new AbortController();
+    const res = await runSchedule({
+      action: 'watch',
+      workspace: ws,
+      tickIntervalMs: 10,
+      maxTicks: 1,
+      signal: controller.signal,
+      onLog: () => {},
+      createBrowserDriverImpl: async (kind, opts) => {
+        driverCalls.push({ kind, profileDir: opts?.profileDir, autoLaunch: opts?.autoLaunch });
+        return fakeDriver;
+      }
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.watchResult?.collectRuns, 1);
+    assert.equal(receivedDrivers.length, 1);
+    assert.equal(receivedDrivers[0], fakeDriver);
+    assert.equal(closedCount, 1);
+    assert.equal(driverCalls[0].kind, 'cdp');
+    assert.equal(driverCalls[0].profileDir, paths.browserProfileDir);
+    assert.equal(driverCalls[0].autoLaunch, true);
+  } finally {
+    registerProvider(xProvider);
     fs.rmSync(ws, { recursive: true, force: true });
   }
 });

@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import * as clack from '@clack/prompts';
 import { runAuth } from './commands/auth.js';
-import { runCollect } from './commands/collect.js';
+import { runCollect, withCollectBrowserDriver } from './commands/collect.js';
+import type { BrowserDriver, createBrowserDriver } from './browser/driver.js';
 import { runDemo } from './commands/demo.js';
 import { runDoctor } from './commands/doctor.js';
 import { runDraft } from './commands/draft.js';
@@ -149,11 +150,21 @@ export interface InteractivePrompter {
   isCancel: typeof clack.isCancel;
 }
 
+/** Optional dependency overrides for `runCli()` and `runInteractiveMenu()`. */
+export interface CliDependencies {
+  browserDriver?: BrowserDriver;
+  createBrowserDriverImpl?: typeof createBrowserDriver;
+  runCollectImpl?: typeof runCollect;
+}
+
 export async function runInteractiveMenu(opts: {
   workspace?: string;
   profileName?: string;
   langOverride?: string;
   prompter?: InteractivePrompter;
+  browserDriver?: BrowserDriver;
+  createBrowserDriverImpl?: typeof createBrowserDriver;
+  runCollectImpl?: typeof runCollect;
 }): Promise<number> {
   const ui = opts.prompter ?? clack;
   const initialLocale = detectLocale(process.env, opts.langOverride);
@@ -317,18 +328,34 @@ export async function runInteractiveMenu(opts: {
   if (action === 'collect') {
     const csvInput = await ui.text({ message: 'CSV file path' });
     if (ui.isCancel(csvInput)) return 0;
+    const csvPath = String(csvInput).trim() || undefined;
     const lane = ctx.lanes[0] ?? 'x-en';
     const laneConfig = ctx.profile.lanes[lane];
     const creds = loadCredentials(ctx.paths.credentialsPath);
-    const res = await runCollect({
-      stateDir: ctx.stateDir,
-      lane,
-      laneConfig,
-      credentials: creds,
-      csvPath: String(csvInput).trim() || undefined,
-      pauseFilePath: ctx.paths.pauseFilePath,
-      locale: ctx.locale
-    });
+    const collectFn = opts.runCollectImpl ?? runCollect;
+    const res = await withCollectBrowserDriver(
+      {
+        lanes: [{ lane, laneConfig }],
+        credentials: creds,
+        profile: ctx.profile,
+        browserProfileDir: ctx.paths.browserProfileDir,
+        csvPath,
+        pauseFilePath: ctx.paths.pauseFilePath,
+        browserDriver: opts.browserDriver,
+        createBrowserDriverImpl: opts.createBrowserDriverImpl
+      },
+      (driver) =>
+        collectFn({
+          stateDir: ctx.stateDir,
+          lane,
+          laneConfig,
+          credentials: creds,
+          driver,
+          csvPath,
+          pauseFilePath: ctx.paths.pauseFilePath,
+          locale: ctx.locale
+        })
+    );
     ui.outro(
       t(ctx.locale, 'collect.summary', {
         appended: res.appended,
@@ -364,7 +391,7 @@ function normalizeOptionalExportPromptArg(argv: string[]): string[] {
 }
 
 /** Parse CLI arguments, dispatch the target command, and return a process exit code. */
-export async function runCli(argv: string[]): Promise<number> {
+export async function runCli(argv: string[], deps: CliDependencies = {}): Promise<number> {
   const normalizedArgv = normalizeOptionalExportPromptArg(argv);
   const { values, positionals } = parseArgs({
     args: normalizedArgv,
@@ -572,49 +599,67 @@ export async function runCli(argv: string[]): Promise<number> {
       const targetLanes =
         typeof values.lane === 'string' ? [values.lane] : ctx.lanes;
       const creds = loadCredentials(ctx.paths.credentialsPath);
+      const csvPath = typeof values.csv === 'string' ? values.csv : undefined;
       const manualInput =
         typeof values.manual === 'string'
           ? (JSON.parse(values.manual) as Partial<NormalizedPostSnapshot>[])
           : undefined;
+      const collectFn = deps.runCollectImpl ?? runCollect;
 
-      let totalAppended = 0;
-      let totalExpired = 0;
-      let totalEnqueued = 0;
-      let hadError = false;
-
-      for (const lane of targetLanes) {
-        const res = await runCollect({
-          stateDir: ctx.stateDir,
-          lane,
-          laneConfig: ctx.profile.lanes[lane],
+      return withCollectBrowserDriver(
+        {
+          lanes: targetLanes.map((lane) => ({ lane, laneConfig: ctx.profile.lanes[lane] })),
           credentials: creds,
-          csvPath: typeof values.csv === 'string' ? values.csv : undefined,
+          profile: ctx.profile,
+          browserProfileDir: ctx.paths.browserProfileDir,
+          csvPath,
           manualInput,
-          dryRun: Boolean(values['dry-run']),
           pauseFilePath: ctx.paths.pauseFilePath,
-          locale: ctx.locale
-        });
-        if (res.paused) {
-          process.stdout.write(`${t(ctx.locale, 'collect.paused')}\n`);
-          return 0;
-        }
-        if (!res.ok) {
-          hadError = true;
-          process.stderr.write(`${res.error ?? res.status ?? 'collect failed'}\n`);
-        }
-        totalAppended += res.appended;
-        totalExpired += res.expired;
-        totalEnqueued += res.enqueued;
-      }
+          browserDriver: deps.browserDriver,
+          createBrowserDriverImpl: deps.createBrowserDriverImpl
+        },
+        async (driver) => {
+          let totalAppended = 0;
+          let totalExpired = 0;
+          let totalEnqueued = 0;
+          let hadError = false;
 
-      process.stdout.write(
-        `${t(ctx.locale, 'collect.summary', {
-          appended: totalAppended,
-          expired: totalExpired,
-          enqueued: totalEnqueued
-        })}\n`
+          for (const lane of targetLanes) {
+            const res = await collectFn({
+              stateDir: ctx.stateDir,
+              lane,
+              laneConfig: ctx.profile.lanes[lane],
+              credentials: creds,
+              driver,
+              csvPath,
+              manualInput,
+              dryRun: Boolean(values['dry-run']),
+              pauseFilePath: ctx.paths.pauseFilePath,
+              locale: ctx.locale
+            });
+            if (res.paused) {
+              process.stdout.write(`${t(ctx.locale, 'collect.paused')}\n`);
+              return 0;
+            }
+            if (!res.ok) {
+              hadError = true;
+              process.stderr.write(`${res.error ?? res.status ?? 'collect failed'}\n`);
+            }
+            totalAppended += res.appended;
+            totalExpired += res.expired;
+            totalEnqueued += res.enqueued;
+          }
+
+          process.stdout.write(
+            `${t(ctx.locale, 'collect.summary', {
+              appended: totalAppended,
+              expired: totalExpired,
+              enqueued: totalEnqueued
+            })}\n`
+          );
+          return hadError ? 1 : 0;
+        }
       );
-      return hadError ? 1 : 0;
     }
 
     case 'review': {

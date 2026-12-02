@@ -12,9 +12,21 @@ import { runCollect } from '../src/commands/collect.js';
 import { runMemory } from '../src/commands/memory.js';
 import { runDoctor } from '../src/commands/doctor.js';
 import { runDemo } from '../src/commands/demo.js';
-import { runInteractiveMenu, type InteractivePrompter } from '../src/cli.js';
+import { runInteractiveMenu, runCli, type InteractivePrompter } from '../src/cli.js';
 import { initStateDir, readJsonl, stateCheck, writeYamlFile } from '../src/core/state.js';
-import type { PendingReviewItem, PredictionRecord } from '../src/types.js';
+import { saveConfig, loadConfig } from '../src/core/config.js';
+import { saveCredentials } from '../src/core/credentials.js';
+import { resolveCrealoopPaths } from '../src/core/paths.js';
+import { registerProvider } from '../src/providers/registry.js';
+import { xProvider } from '../src/providers/x.js';
+import type { BrowserDriver } from '../src/browser/driver.js';
+import type {
+  BrowserDriverKind,
+  HealthState,
+  PendingReviewItem,
+  PredictionRecord,
+  ProviderAdapter
+} from '../src/types.js';
 
 const origTmpDir = process.env.TMPDIR;
 const origTemp = process.env.TEMP;
@@ -463,4 +475,174 @@ test('runDraft quick mode normalizes quantiles, runCollect scores order-independ
     }
   });
   assert.equal(code, 0);
+});
+
+test('runCollect does not flag YouTube post with impressions=0 and views>=300 as undersampled miss', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-yt-minsample-'));
+  try {
+    const stateDir = path.join(dir, 'state');
+    initStateDir(stateDir, ['yt-en']);
+    await runDraft({
+      stateDir,
+      lane: 'yt-en',
+      platform: 'youtube',
+      mode: 'regular',
+      hook_text: 'How local models beat cloud cost',
+      hypothesis: 'Developers care about cost benchmarks',
+      kpi: 'views',
+      p10: 200,
+      p50: 500,
+      p90: 1000,
+      kill_condition: 'views < 100',
+      title: 'How local models beat cloud cost',
+      opening_3s: 'We tested 4 local models',
+      duration_sec: 45
+    });
+
+    const ytRes = await runCollect({
+      stateDir,
+      lane: 'yt-en',
+      laneConfig: { platform: 'youtube', kpi: 'views', min_sample: 1000 },
+      manualInput: [
+        {
+          id: 'yt-vid-1',
+          platform: 'youtube',
+          url: 'https://youtube.com/shorts/yt-vid-1',
+          posted_at: '2026-12-03T00:00:00Z',
+          format: 'shorts',
+          hook_text: 'How local models beat cloud cost',
+          snapshot: {
+            at: '2026-12-03T12:00:00Z',
+            window_bucket: '24h',
+            impressions: 0,
+            views: 500,
+            likes: 35,
+            replies: 4,
+            reposts: 1,
+            kpi: { name: 'views', value: 500 }
+          }
+        }
+      ]
+    });
+
+    assert.equal(ytRes.ok, true);
+    assert.equal(ytRes.appended, 1);
+    assert.equal(ytRes.enqueued, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI collect and interactive collect wire BrowserDriver into runCollect and dispose it in finally', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-cli-driver-'));
+  const paths = resolveCrealoopPaths({ workspace: ws });
+  const receivedDrivers: unknown[] = [];
+  const driverCalls: Array<{ kind?: BrowserDriverKind; profileDir?: string; autoLaunch?: boolean }> = [];
+  let closedCount = 0;
+
+  const fakeDriver: BrowserDriver = {
+    kind: 'cdp',
+    withTempPage: async (_url, fn) => fn({} as any),
+    onJsonResponse: () => () => {},
+    waitForLoggedIn: async () => true,
+    close: async () => {
+      closedCount++;
+    }
+  };
+
+  const spyXProvider: ProviderAdapter = {
+    id: xProvider.id,
+    tier: xProvider.tier,
+    authModes: xProvider.authModes,
+    defaultWindowHours: xProvider.defaultWindowHours,
+    defaultMinSample: xProvider.defaultMinSample,
+    verifyAuth: (ctx) => xProvider.verifyAuth(ctx),
+    fetchOutliers: (ctx) => xProvider.fetchOutliers(ctx),
+    collectOwnPosts: async (ctx) => {
+      receivedDrivers.push(ctx.driver);
+      return { status: 'ok', posts: [] };
+    }
+  };
+
+  registerProvider(spyXProvider);
+  try {
+    await runInit({
+      workspace: ws,
+      lanes: { 'x-en': { platform: 'x', kpi: 'likes' } },
+      browserDriver: 'cdp',
+      nonInteractive: true
+    });
+
+    // 1) CLI collect subcommand passes BrowserDriver and closes it
+    const cliCode = await runCli(['collect', '--workspace', ws, '--lane', 'x-en'], {
+      createBrowserDriverImpl: async (kind, opts) => {
+        driverCalls.push({ kind, profileDir: opts?.profileDir, autoLaunch: opts?.autoLaunch });
+        return fakeDriver;
+      }
+    });
+    assert.equal(cliCode, 0);
+    assert.equal(receivedDrivers.length, 1);
+    assert.equal(receivedDrivers[0], fakeDriver);
+    assert.equal(closedCount, 1);
+    assert.equal(driverCalls[0].kind, 'cdp');
+    assert.equal(driverCalls[0].profileDir, paths.browserProfileDir);
+    assert.equal(driverCalls[0].autoLaunch, true);
+
+    // 2) Interactive menu collect passes BrowserDriver when CSV is blank and closes it
+    const interactiveCode = await runInteractiveMenu({
+      workspace: ws,
+      prompter: {
+        intro: () => {},
+        note: () => {},
+        outro: () => {},
+        select: (async () => 'collect') as InteractivePrompter['select'],
+        text: async () => '',
+        isCancel: (_v): _v is symbol => false
+      },
+      createBrowserDriverImpl: async (kind, opts) => {
+        driverCalls.push({ kind, profileDir: opts?.profileDir, autoLaunch: opts?.autoLaunch });
+        return fakeDriver;
+      }
+    });
+    assert.equal(interactiveCode, 0);
+    assert.equal(receivedDrivers.length, 2);
+    assert.equal(receivedDrivers[1], fakeDriver);
+    assert.equal(closedCount, 2);
+
+    // 3) Manual/API-only collect skips BrowserDriver and still succeeds even if createBrowserDriver throws
+    const throwingFactory = async () => {
+      throw new Error('No Chrome/Chromium executable found');
+    };
+    const manualCode = await runCli(
+      ['collect', '--workspace', ws, '--lane', 'x-en', '--manual', JSON.stringify([])],
+      { createBrowserDriverImpl: throwingFactory }
+    );
+    assert.equal(manualCode, 0);
+
+    saveCredentials(paths.credentialsPath, { x: { bearer_token: 'api-token-ok' } });
+    const apiCode = await runCli(['collect', '--workspace', ws, '--lane', 'x-en'], {
+      createBrowserDriverImpl: throwingFactory
+    });
+    assert.equal(apiCode, 0);
+    assert.equal(receivedDrivers.length, 3);
+    assert.equal(receivedDrivers[2], undefined);
+
+    // 4) Non-API browser lane falls back cleanly to cdp_offline without crashing if driver creation throws
+    saveCredentials(paths.credentialsPath, {});
+    const cfg = loadConfig(paths.configPath);
+    cfg.profiles[cfg.active_profile].browser_driver = 'playwright';
+    saveConfig(paths.configPath, cfg);
+    registerProvider(xProvider);
+    const offlineCode = await runCli(['collect', '--workspace', ws, '--lane', 'x-en'], {
+      createBrowserDriverImpl: throwingFactory
+    });
+    assert.equal(offlineCode, 1);
+    const health = JSON.parse(
+      fs.readFileSync(path.join(paths.stateDir, 'queue/health.json'), 'utf8')
+    ) as HealthState;
+    assert.equal(health.status, 'cdp_offline');
+  } finally {
+    registerProvider(xProvider);
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
 });

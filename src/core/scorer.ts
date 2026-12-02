@@ -2,10 +2,12 @@ import type {
   EvidenceGrade,
   HealthState,
   NormalizedPostSnapshot,
+  PlatformId,
   PredictionRecord
 } from '../types.js';
 
 const CIRCUIT_BREAKER_THRESHOLD = 3;
+const YOUTUBE_MIN_VIEWS_SAMPLE = 300;
 
 function pickLatestByAt(
   a: NormalizedPostSnapshot,
@@ -52,7 +54,18 @@ export function evaluateLatestSnapshot(
     return 'miss';
   }
 
-  if (target.snapshot.impressions < minSample) {
+  const ytViews = Math.max(
+    typeof target.snapshot.views === 'number' && Number.isFinite(target.snapshot.views)
+      ? target.snapshot.views
+      : 0,
+    target.snapshot.kpi?.name === 'views' && Number.isFinite(target.snapshot.kpi.value)
+      ? target.snapshot.kpi.value
+      : 0
+  );
+  const meetsYouTubeViewsFallback =
+    target.platform === 'youtube' && ytViews >= YOUTUBE_MIN_VIEWS_SAMPLE;
+
+  if (target.snapshot.impressions < minSample && !meetsYouTubeViewsFallback) {
     return 'miss';
   }
 
@@ -79,27 +92,48 @@ export function evaluateLatestSnapshot(
 /**
  * Update collector health state after a run; trips at 3 consecutive `parser_error`s
  * without incrementing the parser failure counter on `auth_expired` or `cdp_offline`.
+ * Tracks per-platform failures in `affected_platforms` and only resets to `ok` when empty.
  */
 export function applyCircuitBreaker(
   health: HealthState,
   outcome: 'ok' | 'auth_expired' | 'cdp_offline' | 'parser_error',
-  errMsg?: string
+  errMsg?: string,
+  platform?: PlatformId
 ): HealthState {
   const updated_at = new Date().toISOString();
+  const prevAffected = Array.isArray(health.affected_platforms)
+    ? [...health.affected_platforms]
+    : [];
+
+  if (outcome === 'ok') {
+    const remainingAffected = platform
+      ? prevAffected.filter((p) => p !== platform)
+      : [];
+    if (remainingAffected.length === 0) {
+      return {
+        status: 'ok',
+        consecutive_parser_failures: 0,
+        updated_at
+      };
+    }
+    return {
+      status: health.status,
+      consecutive_parser_failures: health.consecutive_parser_failures ?? 0,
+      ...(health.last_error !== undefined ? { last_error: health.last_error } : {}),
+      affected_platforms: remainingAffected,
+      updated_at
+    };
+  }
+
+  const nextAffected = platform
+    ? Array.from(new Set<PlatformId>([...prevAffected, platform]))
+    : prevAffected;
   const base: HealthState = {
     status: health.status,
     consecutive_parser_failures: health.consecutive_parser_failures ?? 0,
-    ...(health.affected_platforms ? { affected_platforms: [...health.affected_platforms] } : {}),
+    ...(nextAffected.length > 0 ? { affected_platforms: nextAffected } : {}),
     updated_at
   };
-
-  if (outcome === 'ok') {
-    return {
-      ...base,
-      status: 'ok',
-      consecutive_parser_failures: 0
-    };
-  }
 
   if (outcome === 'auth_expired' || outcome === 'cdp_offline') {
     const last_error = errMsg ?? health.last_error;
