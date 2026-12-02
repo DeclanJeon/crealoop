@@ -79,7 +79,18 @@ test('stateCheck accepts legacy SNS state schema layout (synthetic fixture + opt
       fs.mkdirSync(path.join(tmp, rel), { recursive: true });
     }
     fs.writeFileSync(path.join(tmp, 'ledger/x-jp/posts.jsonl'), '');
-    fs.writeFileSync(path.join(tmp, 'ledger/x-jp/predictions.jsonl'), '');
+    fs.writeFileSync(
+      path.join(tmp, 'ledger/x-jp/predictions.jsonl'),
+      JSON.stringify({
+        id: 'legacy-pred-1',
+        post_id: null,
+        made_at: '2025-01-01T00:00:00Z',
+        kpi: 'likes',
+        p10: 5,
+        p50: 15,
+        p90: 40
+      }) + '\n'
+    );
     fs.writeFileSync(path.join(tmp, 'playbook/x-jp/rules.yaml'), 'rules: []\n');
     fs.writeFileSync(path.join(tmp, 'playbook/x-jp/anti-patterns.yaml'), 'anti_patterns: []\n');
     fs.writeFileSync(path.join(tmp, 'queue/pending-review.jsonl'), '');
@@ -98,13 +109,41 @@ test('stateCheck accepts legacy SNS state schema layout (synthetic fixture + opt
 
     const syntheticCheck = stateCheck(tmp, ['x-jp']);
     assert.equal(syntheticCheck.ok, true, syntheticCheck.errors.join('; '));
+    assert.ok(
+      syntheticCheck.warnings.some((w) => /legacy-pred-1/i.test(w) && /status/i.test(w)),
+      `Expected warning for legacy prediction without status, got: ${syntheticCheck.warnings.join('; ')}`
+    );
+
+    // Invalid quantiles on a legacy prediction without status must still be rejected
+    fs.writeFileSync(
+      path.join(tmp, 'ledger/x-jp/predictions.jsonl'),
+      JSON.stringify({
+        id: 'legacy-bad-q',
+        made_at: '2025-01-01T00:00:00Z',
+        kpi: 'likes',
+        p10: 50,
+        p50: 15,
+        p90: 40
+      }) + '\n'
+    );
+    const badQuantileCheck = stateCheck(tmp, ['x-jp']);
+    assert.equal(badQuantileCheck.ok, false);
+    assert.ok(
+      badQuantileCheck.errors.some((e) => /p10|quantile/i.test(e)),
+      `Expected quantile error for legacy prediction, got: ${badQuantileCheck.errors.join('; ')}`
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 
   const legacyDir = process.env.CREALOOP_LEGACY_STATE_DIR;
   if (legacyDir && fs.existsSync(legacyDir)) {
-    const localCheck = stateCheck(legacyDir, ['x-jp', 'x-kr', 'threads-kr']);
+    const discoveredLanes = fs
+      .readdirSync(path.join(legacyDir, 'ledger'), { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name);
+    assert.ok(discoveredLanes.length > 0, 'Expected at least one lane directory in legacy ledger');
+    const localCheck = stateCheck(legacyDir, discoveredLanes);
     assert.equal(localCheck.ok, true, localCheck.errors.join('; '));
   }
 });

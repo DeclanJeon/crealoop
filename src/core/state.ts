@@ -283,22 +283,13 @@ function validatePredictionsCsv(filePath: string, errors: string[]): void {
   }
 }
 
-function validatePredictionRecord(
-  record: Record<string, unknown>,
+function validateQuantiles(
+  pred: Partial<PredictionRecord>,
   relLabel: string,
   lineNum: number,
-  nowMs: number,
+  label: string,
   errors: string[]
 ): void {
-  const pred = record as Partial<PredictionRecord>;
-  if (typeof pred.id !== 'string' || typeof pred.status !== 'string') {
-    errors.push(`${relLabel} line ${lineNum}: missing required id or status`);
-    return;
-  }
-  if (pred.status !== 'active') {
-    // Expired and canceled predictions are ignored for active quantile & orphan checks.
-    return;
-  }
   if (
     typeof pred.p10 !== 'number' ||
     typeof pred.p50 !== 'number' ||
@@ -308,8 +299,37 @@ function validatePredictionRecord(
     !Number.isFinite(pred.p90) ||
     !(pred.p10 <= pred.p50 && pred.p50 <= pred.p90)
   ) {
-    errors.push(`${relLabel} line ${lineNum} (${pred.id}): active prediction violates p10 <= p50 <= p90`);
+    errors.push(`${relLabel} line ${lineNum} (${pred.id}): ${label} violates p10 <= p50 <= p90`);
   }
+}
+
+function validatePredictionRecord(
+  record: Record<string, unknown>,
+  relLabel: string,
+  lineNum: number,
+  nowMs: number,
+  errors: string[],
+  warnings: string[]
+): void {
+  const pred = record as Partial<PredictionRecord>;
+  if (typeof pred.id !== 'string') {
+    errors.push(`${relLabel} line ${lineNum}: missing required id`);
+    return;
+  }
+  if (pred.status === undefined) {
+    warnings.push(`${relLabel} line ${lineNum} (${pred.id}): legacy prediction missing status`);
+    validateQuantiles(pred, relLabel, lineNum, 'legacy prediction', errors);
+    return;
+  }
+  if (typeof pred.status !== 'string') {
+    errors.push(`${relLabel} line ${lineNum} (${pred.id}): invalid status type (expected string)`);
+    return;
+  }
+  if (pred.status !== 'active') {
+    // Expired and canceled predictions are ignored for active quantile & orphan checks.
+    return;
+  }
+  validateQuantiles(pred, relLabel, lineNum, 'active prediction', errors);
 
   const madeAtMs = typeof pred.made_at === 'string' ? Date.parse(pred.made_at) : Number.NaN;
   if (Number.isNaN(madeAtMs)) {
@@ -368,7 +388,7 @@ export function stateCheck(
 
       const predsRel = `ledger/${lane}/predictions.jsonl`;
       validateJsonlFile(path.join(stateDir, predsRel), predsRel, errors, (record, lineNum) => {
-        validatePredictionRecord(record, predsRel, lineNum, nowMs, errors);
+        validatePredictionRecord(record, predsRel, lineNum, nowMs, errors, warnings);
       });
 
       validateYamlSyntaxAndArray(
