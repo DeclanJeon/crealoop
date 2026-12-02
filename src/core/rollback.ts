@@ -78,10 +78,11 @@ export async function withStateRollback<T>(
 ): Promise<T> {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-backup-'));
   const backupDir = path.join(tempRoot, 'state');
-  const hadStateDir = fs.existsSync(stateDir);
-  const preLanes = hadStateDir ? discoverLanes(stateDir) : [];
 
   try {
+    const hadStateDir = fs.existsSync(stateDir);
+    const preLanes = hadStateDir ? discoverLanes(stateDir) : [];
+
     if (hadStateDir) {
       fs.cpSync(stateDir, backupDir, {
         recursive: true,
@@ -89,24 +90,26 @@ export async function withStateRollback<T>(
       });
     }
 
-    const result = await fn();
+    try {
+      const result = await fn();
 
-    const shouldValidate =
-      options?.validateAfter !== false &&
-      (options?.lanes !== undefined || hasStateMarkers(backupDir) || hasStateMarkers(stateDir));
+      const shouldValidate =
+        options?.validateAfter !== false &&
+        (options?.lanes !== undefined || hasStateMarkers(backupDir) || hasStateMarkers(stateDir));
 
-    if (shouldValidate) {
-      const lanes = options?.lanes ?? [...new Set([...preLanes, ...discoverLanes(stateDir)])];
-      const check = stateCheck(stateDir, lanes);
-      if (!check.ok) {
-        throw new Error(`State validation failed after mutation: ${check.errors.join('; ')}`);
+      if (shouldValidate) {
+        const lanes = options?.lanes ?? [...new Set([...preLanes, ...discoverLanes(stateDir)])];
+        const check = stateCheck(stateDir, lanes);
+        if (!check.ok) {
+          throw new Error(`State validation failed after mutation: ${check.errors.join('; ')}`);
+        }
       }
-    }
 
-    return result;
-  } catch (err: unknown) {
-    restoreSnapshot(stateDir, backupDir, hadStateDir);
-    throw err;
+      return result;
+    } catch (err: unknown) {
+      restoreSnapshot(stateDir, backupDir, hadStateDir);
+      throw err;
+    }
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

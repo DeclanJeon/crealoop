@@ -197,3 +197,28 @@ test('withStateRollback restores state on failed stateCheck and preserves outer 
   }
   assert.equal(fs.existsSync(path.join(dir, '.state.lock')), false);
 });
+
+test('withStateRollback preserves original stateDir if snapshot backup fails', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-rb-snapfail-'));
+  initStateDir(dir, ['x-en']);
+  const markerPath = path.join(dir, 'calibration/predictions.csv');
+  const beforeCsv = fs.readFileSync(markerPath, 'utf8');
+
+  let fnCalled = false;
+  t.mock.method(fs, 'cpSync', () => {
+    throw new Error('disk full during snapshot');
+  });
+
+  await assert.rejects(
+    () =>
+      withStateRollback(dir, async () => {
+        fnCalled = true;
+      }),
+    /disk full during snapshot/
+  );
+
+  assert.equal(fnCalled, false);
+  assert.equal(fs.existsSync(markerPath), true);
+  assert.equal(fs.readFileSync(markerPath, 'utf8'), beforeCsv);
+  assert.equal(stateCheck(dir, ['x-en']).ok, true);
+});
