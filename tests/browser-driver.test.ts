@@ -316,7 +316,7 @@ test('createBrowserDriver resolves cdp, playwright, agbrowse, obscura, and auto 
                     url: () => 'https://x.com/i/api/graphql/Analytics',
                     status: () => 200,
                     headers: () => ({ 'content-type': 'application/json' }),
-                    text: async () => JSON.stringify({ impressions: 4200 })
+                    text: async () => `)]}'\n${JSON.stringify({ impressions: 4200 })}`
                   });
                 },
                 evaluate: async () => 'ok' as any,
@@ -460,4 +460,86 @@ test('createBrowserDriver auto falls back to obscura when Chrome/CDP/Playwright 
     commandRunner: async () => JSON.stringify({ url: 'https://example.com', title: 'Fallback', text: '' })
   });
   assert.equal(driver.kind, 'obscura');
+});
+
+test('CdpBrowserPage.ensureDomainsEnabled serializes concurrent callers and resets on failure', async () => {
+  const sentOrder: string[] = [];
+  let failFirstEnable = true;
+
+  const client = await CdpClient.connect('ws://127.0.0.1:19227/devtools/page/1', {
+    WebSocketImpl: class extends MockWebSocket {
+      constructor(url: string) {
+        super(url, (payload, ws) => {
+          const id = payload.id as number;
+          const method = payload.method as string;
+          sentOrder.push(method);
+
+          if (method === 'Page.enable') {
+            setTimeout(() => {
+              if (failFirstEnable) {
+                failFirstEnable = false;
+                ws.emitServerMessage({ id, error: { code: -32000, message: 'transient enable failure' } });
+              } else {
+                ws.emitServerMessage({ id, result: {} });
+              }
+            }, 15);
+            return;
+          }
+
+          if (method === 'Page.navigate') {
+            ws.emitServerMessage({ id, result: { frameId: 'f1' } });
+            ws.emitServerMessage({
+              method: 'Page.loadEventFired',
+              sessionId: 's1',
+              params: { timestamp: 1 }
+            });
+            return;
+          }
+
+          ws.emitServerMessage({ id, result: {} });
+        });
+      }
+    } as any
+  });
+
+  const page = new CdpBrowserPage(client, { targetId: 't1', sessionId: 's1' });
+  // First attempt: onJsonResponse kicks off ensureDomainsEnabled and fails transiently;
+  // concurrent goto() must await that same in-flight promise and reject rather than racing Page.navigate ahead.
+  page.onJsonResponse('api/test', () => {});
+  await assert.rejects(() => page.goto('https://example.com'), /transient enable failure/);
+  assert.ok(!sentOrder.includes('Page.navigate'));
+
+  // Second attempt: domainsPromise was reset on failure, so retry succeeds cleanly.
+  await page.goto('https://example.com');
+  assert.equal(sentOrder.filter((m) => m === 'Network.enable').length, 1);
+  assert.ok(sentOrder.indexOf('Network.enable') < sentOrder.indexOf('Page.navigate'));
+
+  await page.close();
+});
+
+test('launchIsolatedChrome handles child process error events without crashing', async () => {
+  const tmpProfile = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-err-profile-'));
+  try {
+    await assert.rejects(
+      () =>
+        launchIsolatedChrome(tmpProfile, undefined, {
+          chromePath: '/nonexistent/chrome-bin',
+          port: 19228,
+          timeoutMs: 1000,
+          spawnFn: (() => {
+            const fakeChild = new EventEmitter() as any;
+            fakeChild.stdout = new EventEmitter();
+            fakeChild.stderr = new EventEmitter();
+            fakeChild.kill = () => true;
+            setTimeout(() => {
+              fakeChild.emit('error', Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }));
+            }, 10);
+            return fakeChild;
+          }) as any
+        }),
+      /EACCES/
+    );
+  } finally {
+    fs.rmSync(tmpProfile, { recursive: true, force: true });
+  }
 });

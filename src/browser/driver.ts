@@ -9,6 +9,7 @@ import {
   findExecutableInPath,
   launchIsolatedChrome,
   matchesUrlPattern,
+  parseJsonBody,
   scanOpenCdpPorts,
   type JsonResponseEvent,
   type JsonResponseHandler,
@@ -382,7 +383,7 @@ export class PlaywrightDriver implements BrowserDriver {
             let rawBody: string | undefined;
             if (typeof res.text === 'function') {
               rawBody = await res.text();
-              data = JSON.parse(rawBody);
+              data = parseJsonBody(rawBody, false);
             } else if (typeof res.json === 'function') {
               data = await res.json();
             } else {

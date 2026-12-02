@@ -300,11 +300,18 @@ export async function launchIsolatedChrome(
 
   let exited = false;
   let exitDetail = '';
+  let spawnError: Error | null = null;
   const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
     exited = true;
     exitDetail = `code=${code ?? 'null'} signal=${signal ?? 'null'}`;
   };
+  const onError = (err: Error) => {
+    if (!spawnError) {
+      spawnError = err;
+    }
+  };
   child.once('exit', onExit);
+  child.on('error', onError);
 
   const kill = () => {
     try {
@@ -316,7 +323,14 @@ export async function launchIsolatedChrome(
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    const err = spawnError as Error | null;
+    if (err) {
+      child.off('exit', onExit);
+      kill();
+      throw new Error(`Failed to spawn isolated Chrome: ${err.message}`);
+    }
     if (exited) {
+      child.off('exit', onExit);
       throw new Error(`Isolated Chrome exited before CDP became ready (${exitDetail})`);
     }
     const version = await fetchCdpVersion(port, host, 350);
@@ -587,7 +601,7 @@ export class CdpBrowserPage {
   private readonly targetId?: string;
   private readonly sessionId?: string;
   private readonly closeClientOnClose: boolean;
-  private domainsEnabled = false;
+  private domainsPromise?: Promise<void>;
   private networkAttached = false;
   private closed = false;
   private readonly jsonHandlers = new Set<TrackedJsonHandler>();
@@ -604,12 +618,18 @@ export class CdpBrowserPage {
     this.closeClientOnClose = opts.closeClientOnClose ?? false;
   }
 
-  private async ensureDomainsEnabled(): Promise<void> {
-    if (this.domainsEnabled) return;
-    this.domainsEnabled = true;
-    await this.client.send('Page.enable', {}, this.sessionId);
-    await this.client.send('Runtime.enable', {}, this.sessionId);
-    await this.client.send('Network.enable', {}, this.sessionId);
+  private ensureDomainsEnabled(): Promise<void> {
+    if (!this.domainsPromise) {
+      this.domainsPromise = (async () => {
+        await this.client.send('Page.enable', {}, this.sessionId);
+        await this.client.send('Runtime.enable', {}, this.sessionId);
+        await this.client.send('Network.enable', {}, this.sessionId);
+      })().catch((err) => {
+        this.domainsPromise = undefined;
+        throw err;
+      });
+    }
+    return this.domainsPromise;
   }
 
   private matchesSession(eventSessionId?: string): boolean {
