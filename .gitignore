@@ -1,0 +1,7 @@
+node_modules/
+dist/
+dist-test/
+.superpowers/
+credentials.json
+.crealoop/credentials.json
+browser-profile/
