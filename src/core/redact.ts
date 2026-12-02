@@ -1,6 +1,11 @@
 const REDACTION_RULES: Array<[RegExp, string]> = [
-  // Bearer authorization headers/tokens
-  [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]'],
+  // Authorization: Bearer <token> headers (case-insensitive header prefix, >=8-char token)
+  [/\b(Authorization:\s*Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]'],
+  // Standalone Bearer <token> (case-sensitive Bearer, >=8 chars, non-plain-word token markers)
+  [
+    /\bBearer\s+(?=[A-Za-z0-9._~+/=-]*(?:[0-9._~+/=-]|[a-z][A-Za-z0-9._~+/=-]*[A-Z]))[A-Za-z0-9._~+/=-]{8,}/g,
+    'Bearer [REDACTED]'
+  ],
   // Anthropic, OpenAI, Google, OAuth, and GitHub API keys/tokens
   [/\bsk-ant-[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]'],
   [/\bsk-(?:proj-|live-|test-|svcacct-)?[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]'],

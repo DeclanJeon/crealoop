@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 interface LockPayload {
   pid: number;
+  token: string;
   created_at: string;
 }
 
@@ -24,18 +26,112 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function tryRemoveStaleLock(lockPath: string): boolean {
+function readLockSnapshot(lockPath: string): { ino: number; payload: Partial<LockPayload> } | null {
   try {
+    const stat = fs.statSync(lockPath);
     const raw = fs.readFileSync(lockPath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<LockPayload>;
-    if (typeof parsed.pid === 'number' && parsed.pid !== process.pid && !isPidAlive(parsed.pid)) {
-      fs.unlinkSync(lockPath);
-      return true;
-    }
+    const payload = JSON.parse(raw) as Partial<LockPayload>;
+    return { ino: stat.ino, payload };
   } catch {
-    // Lock file may have been unlinked concurrently or is unreadable; let caller retry or time out.
+    return null;
   }
-  return false;
+}
+
+function isStalePayload(payload: Partial<LockPayload>): boolean {
+  return typeof payload.pid === 'number' && payload.pid !== process.pid && !isPidAlive(payload.pid);
+}
+
+function unlinkIfOwned(filePath: string, expectedIno: number, expectedToken: string): void {
+  try {
+    const snapshot = readLockSnapshot(filePath);
+    if (!snapshot) return;
+    if (snapshot.ino !== expectedIno || snapshot.payload.token !== expectedToken) {
+      return;
+    }
+    fs.unlinkSync(filePath);
+  } catch {
+    // Lock already removed or replaced.
+  }
+}
+
+function tryRemoveStaleLock(lockPath: string, stateDir: string): boolean {
+  const initial = readLockSnapshot(lockPath);
+  if (!initial || !isStalePayload(initial.payload)) {
+    return false;
+  }
+
+  const reclaimPath = path.join(stateDir, '.state.lock.reclaim');
+  const reclaimTmpPath = path.join(
+    stateDir,
+    `.state.lock.reclaim.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`
+  );
+  const reclaimToken = crypto.randomUUID();
+  const reclaimPayload: LockPayload = {
+    pid: process.pid,
+    token: reclaimToken,
+    created_at: new Date().toISOString()
+  };
+
+  fs.writeFileSync(reclaimTmpPath, `${JSON.stringify(reclaimPayload)}\n`, 'utf8');
+
+  let reclaimAcquired = false;
+  let reclaimIno = -1;
+
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        fs.linkSync(reclaimTmpPath, reclaimPath);
+        reclaimIno = fs.statSync(reclaimPath).ino;
+        reclaimAcquired = true;
+        break;
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'EEXIST') {
+          throw err;
+        }
+        const existingReclaim = readLockSnapshot(reclaimPath);
+        if (existingReclaim && isStalePayload(existingReclaim.payload)) {
+          try {
+            fs.unlinkSync(reclaimPath);
+            continue;
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      }
+    }
+
+    if (!reclaimAcquired) {
+      return false;
+    }
+
+    const confirmed = readLockSnapshot(lockPath);
+    if (
+      !confirmed ||
+      confirmed.ino !== initial.ino ||
+      confirmed.payload.token !== initial.payload.token ||
+      !isStalePayload(confirmed.payload)
+    ) {
+      return false;
+    }
+
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (reclaimAcquired) {
+      unlinkIfOwned(reclaimPath, reclaimIno, reclaimToken);
+    }
+    if (fs.existsSync(reclaimTmpPath)) {
+      try {
+        fs.unlinkSync(reclaimTmpPath);
+      } catch {
+        // Ignore temp cleanup failure.
+      }
+    }
+  }
 }
 
 /** Return true when the crealoop killswitch pause file exists. */
@@ -45,7 +141,8 @@ export function isPaused(pauseFilePath: string): boolean {
 
 /**
  * Acquire an exclusive state directory lock via atomic `fs.linkSync(tmp, lockPath)`,
- * reclaiming stale locks whose PID is no longer alive. Returns an idempotent release fn.
+ * reclaiming stale locks safely under a secondary atomic `.state.lock.reclaim` lock.
+ * Returns an idempotent, ownership-verified release function.
  */
 export function acquireStateLock(stateDir: string, timeoutMs = 5000): () => void {
   fs.mkdirSync(stateDir, { recursive: true });
@@ -55,8 +152,10 @@ export function acquireStateLock(stateDir: string, timeoutMs = 5000): () => void
     `.state.lock.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`
   );
 
+  const ownedToken = crypto.randomUUID();
   const payload: LockPayload = {
     pid: process.pid,
+    token: ownedToken,
     created_at: new Date().toISOString()
   };
   fs.writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`, 'utf8');
@@ -67,6 +166,7 @@ export function acquireStateLock(stateDir: string, timeoutMs = 5000): () => void
     while (true) {
       try {
         fs.linkSync(tmpPath, lockPath);
+        const ownedIno = fs.statSync(lockPath).ino;
         try {
           fs.unlinkSync(tmpPath);
         } catch {
@@ -76,18 +176,14 @@ export function acquireStateLock(stateDir: string, timeoutMs = 5000): () => void
         return () => {
           if (released) return;
           released = true;
-          try {
-            fs.unlinkSync(lockPath);
-          } catch {
-            // Lock already removed.
-          }
+          unlinkIfOwned(lockPath, ownedIno, ownedToken);
         };
       } catch (err: unknown) {
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code !== 'EEXIST') {
           throw err;
         }
-        if (tryRemoveStaleLock(lockPath)) {
+        if (tryRemoveStaleLock(lockPath, stateDir)) {
           continue;
         }
         const remaining = deadline - Date.now();

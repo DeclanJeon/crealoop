@@ -73,13 +73,19 @@ test('resolveCrealoopPaths supports workspace, POSIX global, and Windows APPDATA
 
 test('redactText scrubs API keys, emails, phones, POSIX and Windows user paths', () => {
   const raw =
-    'Key sk-proj-abc1234567890 ant sk-ant-api03-xyz987654 g AIzaSyDummyKey1234567890 ya29.a0AfH6SMDummyToken12345 gh ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456 Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig email a@b.com phone 010-1234-5678 date 2026-12-03 path /home/alice/x /Users/bob/y C:\\Users\\carol\\z';
+    'Key sk-proj-abc1234567890 ant sk-ant-api03-xyz987654 g AIzaSyDummyKey1234567890 ya29.a0AfH6SMDummyToken12345 gh ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456 Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig auth Authorization: bearer tok_secret_9876 email a@b.com phone 010-1234-5678 date 2026-12-03 path /home/alice/x /Users/bob/y C:\\Users\\carol\\z';
   const out = redactText(raw);
   assert.doesNotMatch(
     out,
-    /sk-proj-abc1234567890|sk-ant-api03-xyz987654|AIzaSyDummyKey1234567890|ya29\.a0AfH6SMDummyToken12345|ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456|eyJhbGciOiJIUzI1NiJ9|a@b\.com|010-1234-5678|\/home\/alice|\/Users\/bob|C:\\Users\\carol/
+    /sk-proj-abc1234567890|sk-ant-api03-xyz987654|AIzaSyDummyKey1234567890|ya29\.a0AfH6SMDummyToken12345|ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456|eyJhbGciOiJIUzI1NiJ9|tok_secret_9876|a@b\.com|010-1234-5678|\/home\/alice|\/Users\/bob|C:\\Users\\carol/
   );
   assert.match(out, /2026-12-03/);
+});
+
+test('redactText preserves ordinary English prose using the word bearer', () => {
+  const prose =
+    'Do not shoot the bearer of bad news when a bearer token or Bearer authentication scheme is discussed.';
+  assert.equal(redactText(prose), prose);
 });
 
 test('acquireStateLock uses atomic linkSync and prevents concurrent acquisition', () => {
@@ -99,8 +105,49 @@ test('acquireStateLock uses atomic linkSync and prevents concurrent acquisition'
 test('acquireStateLock reclaims stale lock from non-existent PID', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-stale-lock-'));
   const lockPath = path.join(dir, '.state.lock');
-  fs.writeFileSync(lockPath, JSON.stringify({ pid: 99999999, created_at: new Date().toISOString() }));
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 99999999, token: 'stale-1', created_at: new Date().toISOString() }));
   const release = acquireStateLock(dir, 100);
+  const active = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid: number; token: string };
+  assert.equal(active.pid, process.pid);
+  assert.equal(typeof active.token, 'string');
+  assert.ok(active.token.length > 0);
+  assert.equal(fs.existsSync(path.join(dir, '.state.lock.reclaim')), false);
+  release();
+});
+
+test('acquireStateLock release verifies ownership and does not unlink another owner lock', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-lock-owner-'));
+  const lockPath = path.join(dir, '.state.lock');
+  const release1 = acquireStateLock(dir, 100);
+
+  // Simulate another owner replacing the lock after expiration/reclaim
+  fs.unlinkSync(lockPath);
+  const release2 = acquireStateLock(dir, 100);
+  const owner2Payload = fs.readFileSync(lockPath, 'utf8');
+
+  release1();
+  assert.equal(fs.existsSync(lockPath), true);
+  assert.equal(fs.readFileSync(lockPath, 'utf8'), owner2Payload);
+
+  release2();
+  assert.equal(fs.existsSync(lockPath), false);
+});
+
+test('acquireStateLock serializes stale reclaim via .state.lock.reclaim', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-reclaim-lock-'));
+  const lockPath = path.join(dir, '.state.lock');
+  const reclaimPath = path.join(dir, '.state.lock.reclaim');
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 99999999, token: 'stale-2', created_at: new Date().toISOString() }));
+  fs.writeFileSync(reclaimPath, JSON.stringify({ pid: process.pid, created_at: new Date().toISOString() }));
+
+  // Live reclaim lock prevents another process from racing to unlink .state.lock
+  assert.throws(() => acquireStateLock(dir, 60), /lock/i);
+  assert.equal(fs.existsSync(lockPath), true);
+
+  // Dead reclaim lock can be recovered
+  fs.writeFileSync(reclaimPath, JSON.stringify({ pid: 99999998, created_at: new Date().toISOString() }));
+  const release = acquireStateLock(dir, 100);
+  assert.equal(fs.existsSync(reclaimPath), false);
   release();
 });
 
