@@ -1,6 +1,7 @@
 import type { PlatformId, ProviderAdapter } from '../types.js';
+import { EXTENSIBLE_PLATFORM_IDS, createExtensibleProvider } from './extensible.js';
 import { InstagramProvider } from './instagram.js';
-import { ManualCsvProvider, getPlatformDefaults, type PlatformDefaults } from './manual-csv.js';
+import { getPlatformDefaults, type PlatformDefaults } from './manual-csv.js';
 import { ThreadsProvider } from './threads.js';
 import { XProvider } from './x.js';
 import { YouTubeProvider } from './youtube.js';
@@ -32,14 +33,16 @@ export class ProviderRegistry {
   }
 }
 
-/** Create a `ProviderRegistry` pre-seeded with built-in Tier-1 and manual/CSV providers. */
+/** Create a `ProviderRegistry` pre-seeded with built-in Tier-1 and extensible providers. */
 export function createDefaultRegistry(): ProviderRegistry {
   const registry = new ProviderRegistry();
-  registry.registerProvider(new ManualCsvProvider());
   registry.registerProvider(new YouTubeProvider());
   registry.registerProvider(new InstagramProvider());
   registry.registerProvider(new XProvider());
   registry.registerProvider(new ThreadsProvider());
+  for (const id of EXTENSIBLE_PLATFORM_IDS) {
+    registry.registerProvider(createExtensibleProvider(id));
+  }
   return registry;
 }
 

@@ -11,12 +11,15 @@ import { runDoctor } from './commands/doctor.js';
 import { runDraft } from './commands/draft.js';
 import { runInit } from './commands/init.js';
 import { runMemory } from './commands/memory.js';
+import { runProvider } from './commands/provider.js';
 import { runReview } from './commands/review.js';
+import { runSchedule } from './commands/schedule.js';
 import { getActiveProfile, loadConfig } from './core/config.js';
 import { loadCredentials } from './core/credentials.js';
 import { resolveCrealoopPaths } from './core/paths.js';
 import { readJsonl } from './core/state.js';
 import { detectLocale, t } from './i18n/index.js';
+import type { OsSchedulerDriver } from './scheduler/index.js';
 import type {
   CrealoopConfig,
   HealthState,
@@ -43,6 +46,8 @@ function printHelp(locale: Locale): void {
     '  collect    Stage 1: Collect metrics (--csv <file> | --manual <json>), bind & score',
     '  review     Stage 2: Diagnose misses/outliers with redaction & rollback safety',
     '  memory     Stage 3: Sync or show Second Brain Markdown mirror (sync | show)',
+    '  provider   Manage extensible provider slots (list | add | test)',
+    '  schedule   Manage OS automation (install | status | remove | watch)',
     '  doctor     Inspect config, 0600 credentials, stateCheck, pause flag & LLM health',
     '  demo       Run isolated 10-second closed-loop sandbox without auth',
     '',
@@ -400,7 +405,13 @@ export async function runCli(argv: string[]): Promise<number> {
       'user-id': { type: 'string' },
       channel: { type: 'string' },
       'downloads-dir': { type: 'string' },
-      timeout: { type: 'string' }
+      timeout: { type: 'string' },
+      driver: { type: 'string' },
+      window: { type: 'string' },
+      'min-sample': { type: 'string' },
+      handle: { type: 'string' },
+      interval: { type: 'string' },
+      bin: { type: 'string' }
     }
   });
 
@@ -729,6 +740,96 @@ export async function runCli(argv: string[]): Promise<number> {
       if (res.maskedToken) {
         process.stdout.write(`Credential: ${res.maskedToken}\n`);
       }
+      return 0;
+    }
+
+    case 'provider': {
+      const subRaw = positionals[1] ?? 'list';
+      if (subRaw !== 'list' && subRaw !== 'add' && subRaw !== 'test') {
+        process.stderr.write(`Unknown provider subcommand: ${subRaw}\n`);
+        return 1;
+      }
+      const numOpt = (v: unknown): number | undefined => {
+        if (typeof v !== 'string') return undefined;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : undefined;
+      };
+      const manualInput =
+        typeof values.manual === 'string'
+          ? (JSON.parse(values.manual) as Partial<NormalizedPostSnapshot>[])
+          : undefined;
+      const res = await runProvider({
+        action: subRaw,
+        target:
+          positionals[2] ?? (typeof values.platform === 'string' ? values.platform : undefined),
+        lane: typeof values.lane === 'string' ? values.lane : undefined,
+        kpi: typeof values.kpi === 'string' ? values.kpi : undefined,
+        windowHours: numOpt(values.window),
+        minSample: numOpt(values['min-sample']),
+        handle: typeof values.handle === 'string' ? values.handle : undefined,
+        csvPath: typeof values.csv === 'string' ? values.csv : undefined,
+        manualInput,
+        workspace: workspaceOpt,
+        profileName: profileOpt,
+        langOverride: langOpt
+      });
+      if (values.json) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+        return res.ok ? 0 : 1;
+      }
+      if (!res.ok) {
+        process.stderr.write(`${res.message}\n`);
+        return 1;
+      }
+      process.stdout.write(`${res.message}\n`);
+      if (subRaw === 'list') {
+        for (const p of res.providers) {
+          process.stdout.write(
+            `- ${p.id} [${p.tier}/${p.evidenceStatus}] auth=${p.authModes.join(',')} window=${p.defaultWindowHours}h minSample=${p.defaultMinSample}\n`
+          );
+        }
+      }
+      return 0;
+    }
+
+    case 'schedule': {
+      const subRaw = positionals[1] ?? 'status';
+      if (
+        subRaw !== 'install' &&
+        subRaw !== 'status' &&
+        subRaw !== 'remove' &&
+        subRaw !== 'watch'
+      ) {
+        process.stderr.write(`Unknown schedule subcommand: ${subRaw}\n`);
+        return 1;
+      }
+      const driverOpt =
+        values.driver === 'systemd' || values.driver === 'launchd' || values.driver === 'schtasks'
+          ? (values.driver as OsSchedulerDriver)
+          : undefined;
+      const intervalMin =
+        typeof values.interval === 'string' && Number.isFinite(Number(values.interval))
+          ? Number(values.interval)
+          : undefined;
+      const res = await runSchedule({
+        action: subRaw,
+        driver: driverOpt,
+        dryRun: Boolean(values['dry-run']),
+        binPath: typeof values.bin === 'string' ? values.bin : undefined,
+        collectIntervalMinutes: intervalMin,
+        workspace: workspaceOpt,
+        profileName: profileOpt,
+        langOverride: langOpt
+      });
+      if (values.json) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+        return res.ok ? 0 : 1;
+      }
+      if (!res.ok) {
+        process.stderr.write(`${res.message}\n`);
+        return 1;
+      }
+      process.stdout.write(`${res.message}\n`);
       return 0;
     }
 
