@@ -186,9 +186,13 @@ export async function runProvider(opts: RunProviderOptions = {}): Promise<RunPro
   }
 
   // action === 'test'
-  const platformId = normalizePlatformTarget(opts.target) ?? 'custom';
-  let adapter = registry.getProvider(platformId);
-  if (!adapter && isExtensiblePlatformId(platformId)) {
+  const targetTrimmed = opts.target?.trim();
+  const platformId = targetTrimmed ? normalizePlatformTarget(targetTrimmed) : 'custom';
+  let adapter =
+    platformId !== null
+      ? registry.getProvider(platformId)
+      : registry.getProvider(targetTrimmed ?? '');
+  if (!adapter && platformId !== null && isExtensiblePlatformId(platformId)) {
     adapter = createExtensibleProvider(platformId);
     registry.registerProvider(adapter);
   }
@@ -198,19 +202,20 @@ export async function runProvider(opts: RunProviderOptions = {}): Promise<RunPro
       action: 'test',
       locale,
       providers,
-      message: `Provider "${opts.target ?? ''}" is not registered`
+      message: `Unknown or unregistered provider "${opts.target ?? ''}". Supported: ${KNOWN_PLATFORMS.join(', ')}`
     };
   }
 
+  const effectivePlatform: PlatformId = platformId ?? adapter.id;
   const creds = fs.existsSync(paths.credentialsPath)
     ? loadCredentials(paths.credentialsPath)
     : {};
-  const lane = opts.lane?.trim() || `${platformId}-test`;
-  const defaults = getPlatformDefaults(platformId, lane);
+  const lane = opts.lane?.trim() || `${effectivePlatform}-test`;
+  const defaults = getPlatformDefaults(effectivePlatform, lane);
   const ctx = {
     lane,
     laneConfig: {
-      platform: platformId,
+      platform: effectivePlatform,
       kpi: opts.kpi || defaults.kpi,
       golden_window_hours: opts.windowHours ?? defaults.windowHours,
       min_sample: opts.minSample ?? defaults.minSample

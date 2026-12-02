@@ -265,6 +265,18 @@ test('crealoop provider and schedule commands work through CLI and runSchedule/r
     assert.equal(testRes.postsCount, 1);
     assert.equal(testRes.evidenceStatus, 'skeleton');
 
+    const unknownTestRes = await runProvider({
+      action: 'test',
+      target: 'unknown-typo',
+      workspace: ws
+    });
+    assert.equal(unknownTestRes.ok, false);
+    assert.match(unknownTestRes.message, /unknown-typo/i);
+
+    const omittedTestRes = await runProvider({ action: 'test', workspace: ws });
+    assert.equal(omittedTestRes.ok, true);
+    assert.equal(omittedTestRes.providerId, 'custom');
+
     const schedDry = await runSchedule({
       action: 'install',
       driver: 'systemd',
@@ -280,6 +292,7 @@ test('crealoop provider and schedule commands work through CLI and runSchedule/r
       0
     );
     assert.equal(await runCli(['provider', 'test', 'reddit', '--workspace', ws]), 0);
+    assert.equal(await runCli(['provider', 'test', 'unknown-typo', '--workspace', ws]), 1);
     assert.equal(await runCli(['schedule', 'install', '--dry-run', '--workspace', ws]), 0);
     assert.equal(await runCli(['schedule', 'status', '--workspace', ws]), 0);
   } finally {
