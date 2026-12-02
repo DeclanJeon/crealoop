@@ -1,5 +1,9 @@
 import type { PlatformId, ProviderAdapter } from '../types.js';
+import { InstagramProvider } from './instagram.js';
 import { ManualCsvProvider, getPlatformDefaults, type PlatformDefaults } from './manual-csv.js';
+import { ThreadsProvider } from './threads.js';
+import { XProvider } from './x.js';
+import { YouTubeProvider } from './youtube.js';
 
 export { getPlatformDefaults, type PlatformDefaults };
 
@@ -28,9 +32,19 @@ export class ProviderRegistry {
   }
 }
 
-/** Shared default registry pre-seeded with the built-in manual/CSV adapter. */
-export const defaultProviderRegistry = new ProviderRegistry();
-defaultProviderRegistry.registerProvider(new ManualCsvProvider());
+/** Create a `ProviderRegistry` pre-seeded with built-in Tier-1 and manual/CSV providers. */
+export function createDefaultRegistry(): ProviderRegistry {
+  const registry = new ProviderRegistry();
+  registry.registerProvider(new ManualCsvProvider());
+  registry.registerProvider(new YouTubeProvider());
+  registry.registerProvider(new InstagramProvider());
+  registry.registerProvider(new XProvider());
+  registry.registerProvider(new ThreadsProvider());
+  return registry;
+}
+
+/** Shared default registry pre-seeded with the built-in manual/CSV and Tier-1 providers. */
+export const defaultProviderRegistry = createDefaultRegistry();
 
 /** Register a provider adapter in the shared default registry. */
 export function registerProvider(adapter: ProviderAdapter): void {
