@@ -248,11 +248,12 @@ async function evaluateInstagramDom(page: BrowserPage): Promise<unknown> {
       if (seen.has(shortcode)) continue;
       seen.add(shortcode);
 
-      const container = anchor.closest('article, [role="button"], li, div') || anchor;
+      const container = anchor.closest('article, [role="button"], li') || anchor.closest('div') || anchor;
       const labels = Array.from(container.querySelectorAll('[aria-label], [role="button"]'))
         .map((el) => el.getAttribute('aria-label') || el.textContent || '')
-        .join(' ');
-      const text = `${container.textContent || ''} ${labels}`.replace(/\s+/g, ' ').trim();
+        .filter(Boolean)
+        .join(' | ');
+      const text = `${labels} | ${container.textContent || ''}`.replace(/\s+/g, ' ').trim();
 
       const reachMatch = text.match(/(?:reach|도달|조회수?|views?|plays?)\s*[:\-]?\s*([\d.,]+\s*[KMB천만억万]?)/i);
       const likeMatch = text.match(/(?:likes?|좋아요)\s*[:\-]?\s*([\d.,]+\s*[KMB천만억万]?)/i);

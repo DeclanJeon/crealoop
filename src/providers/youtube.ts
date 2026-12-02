@@ -302,6 +302,14 @@ function parseAnalyticsReportsMap(data: unknown): Map<string, Record<string, unk
   return byVideo;
 }
 
+function requireItemsArray(data: unknown, endpoint: string): unknown[] {
+  const rec = asRecord(data);
+  if (!rec || !Array.isArray(rec.items)) {
+    throw new Error(`YouTube ${endpoint} response missing valid items array`);
+  }
+  return rec.items as unknown[];
+}
+
 async function evaluateYouTubeStudioDom(page: BrowserPage): Promise<unknown> {
   return page.evaluate(() => {
     const rows = Array.from(
@@ -396,9 +404,26 @@ export class YouTubeProvider implements ProviderAdapter {
         if (res.authExpired) {
           return { ok: false, reason: 'auth_expired' };
         }
-        const channels = extractYouTubeChannels(res.data);
+        requireItemsArray(res.data, 'channels');
+        let channels = extractYouTubeChannels(res.data);
         const pinned = pickString(ctx.laneConfig.channel_id, ctx.credentials.youtube?.channel_id);
-        const selected = pinned ? channels.find((c) => c.id === pinned) ?? channels[0] : channels[0];
+        let selected = pinned ? channels.find((c) => c.id === pinned) : channels[0];
+        if (pinned && !selected) {
+          const byIdRes = await fetchJsonWithAuth(
+            this.fetchFn,
+            `https://www.googleapis.com/youtube/v3/channels?part=snippet&id=${encodeURIComponent(pinned)}`,
+            { headers: { authorization: `Bearer ${token}` } }
+          );
+          if (byIdRes.authExpired) {
+            return { ok: false, reason: 'auth_expired' };
+          }
+          requireItemsArray(byIdRes.data, 'channels');
+          channels = extractYouTubeChannels(byIdRes.data);
+          selected = channels.find((c) => c.id === pinned);
+          if (!selected) {
+            return { ok: false, reason: `Pinned YouTube channel "${pinned}" not found` };
+          }
+        }
         if (!selected) {
           return { ok: false, reason: 'no_channel_found' };
         }
@@ -447,20 +472,39 @@ export class YouTubeProvider implements ProviderAdapter {
         return { status: 'auth_expired', posts: [], error: 'YouTube OAuth token unauthorized' };
       }
 
-      const channels = extractYouTubeChannels(channelsRes.data);
+      const rawItems = requireItemsArray(channelsRes.data, 'channels');
       const pinnedId = pickString(
         ctx.laneConfig.channel_id,
         resolveCredentialSecret(ctx.credentials.youtube?.channel_id)
       );
-      const rawItems = Array.isArray(asRecord(channelsRes.data)?.items)
-        ? (asRecord(channelsRes.data)!.items as unknown[])
-        : [];
-      const selectedChannelObj =
-        (pinnedId
-          ? rawItems.find((item) => pickString(asRecord(item)?.id) === pinnedId)
-          : rawItems[0]) ?? rawItems[0];
-      const channelId =
-        pickString(asRecord(selectedChannelObj)?.id) ?? pinnedId ?? channels[0]?.id;
+
+      let selectedChannelObj: unknown;
+      if (pinnedId) {
+        selectedChannelObj = rawItems.find((item) => pickString(asRecord(item)?.id) === pinnedId);
+        if (!selectedChannelObj) {
+          const byIdRes = await fetchJsonWithAuth(
+            this.fetchFn,
+            `https://www.googleapis.com/youtube/v3/channels?part=snippet,contentDetails&id=${encodeURIComponent(pinnedId)}`,
+            { headers }
+          );
+          if (byIdRes.authExpired) {
+            return { status: 'auth_expired', posts: [], error: 'YouTube OAuth token unauthorized' };
+          }
+          const byIdItems = requireItemsArray(byIdRes.data, 'channels');
+          selectedChannelObj = byIdItems.find((item) => pickString(asRecord(item)?.id) === pinnedId);
+          if (!selectedChannelObj) {
+            return {
+              status: 'parser_error',
+              posts: [],
+              error: `Pinned YouTube channel "${pinnedId}" not found`
+            };
+          }
+        }
+      } else {
+        selectedChannelObj = rawItems[0];
+      }
+
+      const channelId = pickString(asRecord(selectedChannelObj)?.id) ?? pinnedId;
       const uploadsPlaylistId = pickString(
         asRecord(asRecord(asRecord(selectedChannelObj)?.contentDetails)?.relatedPlaylists)?.uploads
       );
@@ -475,9 +519,7 @@ export class YouTubeProvider implements ProviderAdapter {
         if (plRes.authExpired) {
           return { status: 'auth_expired', posts: [] };
         }
-        const plItems = Array.isArray(asRecord(plRes.data)?.items)
-          ? (asRecord(plRes.data)!.items as unknown[])
-          : [];
+        const plItems = requireItemsArray(plRes.data, 'playlistItems');
         videoIds = plItems
           .map((item) => pickString(asRecord(asRecord(item)?.contentDetails)?.videoId))
           .filter((id): id is string => Boolean(id));
@@ -490,9 +532,7 @@ export class YouTubeProvider implements ProviderAdapter {
         if (searchRes.authExpired) {
           return { status: 'auth_expired', posts: [] };
         }
-        const sItems = Array.isArray(asRecord(searchRes.data)?.items)
-          ? (asRecord(searchRes.data)!.items as unknown[])
-          : [];
+        const sItems = requireItemsArray(searchRes.data, 'search');
         videoIds = sItems
           .map((item) => pickString(asRecord(asRecord(item)?.id)?.videoId, asRecord(item)?.id))
           .filter((id): id is string => Boolean(id));
@@ -534,9 +574,7 @@ export class YouTubeProvider implements ProviderAdapter {
         }
       }
 
-      const videoItems = Array.isArray(asRecord(videosRes.data)?.items)
-        ? (asRecord(videosRes.data)!.items as unknown[])
-        : [];
+      const videoItems = requireItemsArray(videosRes.data, 'videos');
       const posts = videoItems.map((item) => {
         const rec = asRecord(item) ?? {};
         const vid = pickString(rec.id) ?? '';
@@ -641,9 +679,7 @@ export class YouTubeProvider implements ProviderAdapter {
       return [];
     }
 
-    const searchItems = Array.isArray(asRecord(searchRes.data)?.items)
-      ? (asRecord(searchRes.data)!.items as unknown[])
-      : [];
+    const searchItems = requireItemsArray(searchRes.data, 'search');
     const ids = searchItems
       .map((item) => pickString(asRecord(asRecord(item)?.id)?.videoId, asRecord(item)?.id))
       .filter((id): id is string => Boolean(id));
@@ -660,9 +696,7 @@ export class YouTubeProvider implements ProviderAdapter {
       return [];
     }
 
-    const videoItems = Array.isArray(asRecord(videosRes.data)?.items)
-      ? (asRecord(videosRes.data)!.items as unknown[])
-      : [];
+    const videoItems = requireItemsArray(videosRes.data, 'videos');
     const nowIso = this.now();
     return videoItems
       .map((item): OutlierPost | null => {

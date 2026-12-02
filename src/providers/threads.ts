@@ -325,6 +325,16 @@ async function evaluateThreadsDom(page: BrowserPage): Promise<unknown> {
       };
     }
 
+    const numPat = '[\\d.,]+\\s*[KMB천만억万]?';
+    const extractMetric = (source: string, labelPattern: string): string | undefined => {
+      const prefixRe = new RegExp(`(?:^|[|\\s,;:])(?:${labelPattern})\\s*[:\\-]?\\s*(${numPat})`, 'i');
+      const prefixMatch = source.match(prefixRe);
+      if (prefixMatch?.[1]) return prefixMatch[1];
+      const suffixRe = new RegExp(`(${numPat})\\s*(?:${labelPattern})(?=$|[|\\s,;.!?:])`, 'i');
+      const suffixMatch = source.match(suffixRe);
+      return suffixMatch?.[1];
+    };
+
     const rawItems: Record<string, unknown>[] = [];
     for (const anchor of postLinks) {
       const href = anchor.getAttribute('href') || '';
@@ -333,31 +343,24 @@ async function evaluateThreadsDom(page: BrowserPage): Promise<unknown> {
       const slug = slugMatch[1];
 
       const container =
-        anchor.closest('[data-pressable-container], article, [role="article"], div') || anchor;
+        anchor.closest('[data-pressable-container], article, [role="article"]') ||
+        anchor.closest('div') ||
+        anchor;
       const ariaChunks = Array.from(
         container.querySelectorAll(
           '[role="button"], [aria-label*="조회"], [aria-label*="views"], [aria-label*="좋아요"], [aria-label*="likes"], [aria-label*="답글"], [aria-label*="replies"], [aria-label*="리포스트"], [aria-label*="reposts"], [aria-label]'
         )
       )
         .map((el) => `${el.getAttribute('aria-label') || ''} ${el.textContent || ''}`.trim())
-        .join(' ');
-      const fullText = `${container.textContent || ''} ${ariaChunks}`.replace(/\s+/g, ' ').trim();
+        .filter(Boolean)
+        .join(' | ');
+      const fullText = `${ariaChunks} | ${container.textContent || ''}`.replace(/\s+/g, ' ').trim();
 
-      const viewMatch = fullText.match(
-        /(?:조회(?:수)?|views?)\s*[:\-]?\s*([\d.,]+\s*[KMB천만억万]?)|([\d.,]+\s*[KMB천만억万]?)\s*(?:조회(?:수)?|views?)/i
-      );
-      const likeMatch = fullText.match(
-        /(?:좋아요|likes?)\s*[:\-]?\s*([\d.,]+\s*[KMB천만억万]?)|([\d.,]+\s*[KMB천만억万]?)\s*(?:좋아요|likes?)/i
-      );
-      const replyMatch = fullText.match(
-        /(?:답글|댓글|repl(?:y|ies))\s*[:\-]?\s*([\d.,]+\s*[KMB천만억万]?)|([\d.,]+\s*[KMB천만억万]?)\s*(?:답글|댓글|repl(?:y|ies))/i
-      );
-      const repostMatch = fullText.match(
-        /(?:리포스트|재게시|reposts?)\s*[:\-]?\s*([\d.,]+\s*[KMB천만억万]?)|([\d.,]+\s*[KMB천만억万]?)\s*(?:리포스트|재게시|reposts?)/i
-      );
-      const quoteMatch = fullText.match(
-        /(?:인용|quotes?)\s*[:\-]?\s*([\d.,]+\s*[KMB천만억万]?)|([\d.,]+\s*[KMB천만억万]?)\s*(?:인용|quotes?)/i
-      );
+      const viewsVal = extractMetric(fullText, '조회(?:수)?|views?');
+      const likesVal = extractMetric(fullText, '좋아요|likes?');
+      const repliesVal = extractMetric(fullText, '답글|댓글|repl(?:y|ies)');
+      const repostsVal = extractMetric(fullText, '리포스트|재게시|reposts?');
+      const quotesVal = extractMetric(fullText, '인용|quotes?');
 
       const textEl = container.querySelector('[dir="auto"], span');
       const postText = (textEl?.textContent || anchor.textContent || '').trim();
@@ -368,11 +371,11 @@ async function evaluateThreadsDom(page: BrowserPage): Promise<unknown> {
         url: href,
         text: postText,
         posted_at: timeEl?.getAttribute('datetime') || undefined,
-        views: viewMatch ? viewMatch[1] || viewMatch[2] : 0,
-        likes: likeMatch ? likeMatch[1] || likeMatch[2] : 0,
-        replies: replyMatch ? replyMatch[1] || replyMatch[2] : 0,
-        reposts: repostMatch ? repostMatch[1] || repostMatch[2] : 0,
-        ...(quoteMatch ? { quotes: quoteMatch[1] || quoteMatch[2] } : {})
+        views: viewsVal ?? 0,
+        likes: likesVal ?? 0,
+        replies: repliesVal ?? 0,
+        reposts: repostsVal ?? 0,
+        ...(quotesVal !== undefined ? { quotes: quotesVal } : {})
       });
     }
 

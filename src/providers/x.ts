@@ -226,6 +226,37 @@ function collectGraphqlTweets(node: unknown, out: Record<string, unknown>[], dep
   }
 }
 
+function hasTimelineOrAnalyticsContainer(node: unknown, depth: number = 0): boolean {
+  if (depth > 8 || !node || typeof node !== 'object') return false;
+  if (Array.isArray(node)) {
+    return node.some((item) => hasTimelineOrAnalyticsContainer(item, depth + 1));
+  }
+  const rec = node as Record<string, unknown>;
+  if (Array.isArray(rec.instructions) || Array.isArray(rec.entries)) {
+    return true;
+  }
+  for (const [key, val] of Object.entries(rec)) {
+    if (!val || typeof val !== 'object') continue;
+    if (/^(?:account_analytics|content_analytics|analytics)$/i.test(key)) {
+      return true;
+    }
+    if (/^(?:timeline|timeline_v2)$/i.test(key)) {
+      const tRec = asRecord(val);
+      if (tRec && (Array.isArray(tRec.instructions) || Array.isArray(tRec.entries))) {
+        return true;
+      }
+      if (hasTimelineOrAnalyticsContainer(val, depth + 1)) {
+        return true;
+      }
+      continue;
+    }
+    if (hasTimelineOrAnalyticsContainer(val, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function extractXBatch(
   payload: unknown,
   ctx: ProviderContext,
@@ -251,10 +282,7 @@ function extractXBatch(
     } else if (obj.data && typeof obj.data === 'object') {
       const gqlTweets: Record<string, unknown>[] = [];
       collectGraphqlTweets(obj.data, gqlTweets);
-      const hasTimeline = JSON.stringify(Object.keys(asRecord(obj.data) ?? {})).match(
-        /viewer|user|timeline|analytics/i
-      );
-      if (gqlTweets.length > 0 || hasTimeline) {
+      if (gqlTweets.length > 0 || hasTimelineOrAnalyticsContainer(obj.data)) {
         rawItems = gqlTweets;
       }
     } else if (pickString(obj.id, obj.rest_id, obj.tweet_id)) {
@@ -319,6 +347,16 @@ async function evaluateXDom(page: BrowserPage): Promise<unknown> {
       };
     }
 
+    const numPat = '[\\d.,]+\\s*[KMB천만억万]?';
+    const extractMetric = (source: string, labelPattern: string): string | undefined => {
+      const prefixRe = new RegExp(`(?:^|[|\\s,;:])(?:${labelPattern})\\s*[:\\-]?\\s*(${numPat})`, 'i');
+      const prefixMatch = source.match(prefixRe);
+      if (prefixMatch?.[1]) return prefixMatch[1];
+      const suffixRe = new RegExp(`(${numPat})\\s*(?:${labelPattern})(?=$|[|\\s,;.!?:])`, 'i');
+      const suffixMatch = source.match(suffixRe);
+      return suffixMatch?.[1];
+    };
+
     const items: Record<string, unknown>[] = [];
     const seen = new Set<string>();
 
@@ -334,20 +372,8 @@ async function evaluateXDom(page: BrowserPage): Promise<unknown> {
       const text = (textNode?.textContent || el.textContent || '').replace(/\s+/g, ' ').trim();
       const ariaTokens = Array.from(el.querySelectorAll('[role="button"], [aria-label]'))
         .map((n) => n.getAttribute('aria-label') || n.textContent || '')
-        .join(' ');
-
-      const impMatch = ariaTokens.match(
-        /(?:([\d.,]+\s*[KMB천만억万]?)\s*(?:views?|impressions?|조회수?|노출)|(?:views?|impressions?|조회수?|노출)\s*[:\-]?\s*([\d.,]+\s*[KMB천만억万]?))/i
-      );
-      const likeMatch = ariaTokens.match(
-        /(?:([\d.,]+\s*[KMB천만억万]?)\s*(?:likes?|마음에\s*들어|좋아요)|(?:likes?|마음에\s*들어|좋아요)\s*[:\-]?\s*([\d.,]+\s*[KMB천만억万]?))/i
-      );
-      const replyMatch = ariaTokens.match(
-        /(?:([\d.,]+\s*[KMB천만억万]?)\s*(?:repl(?:y|ies)|답글)|(?:repl(?:y|ies)|답글)\s*[:\-]?\s*([\d.,]+\s*[KMB천만억万]?))/i
-      );
-      const repostMatch = ariaTokens.match(
-        /(?:([\d.,]+\s*[KMB천만억万]?)\s*(?:reposts?|retweets?|재게시|리트윗)|(?:reposts?|retweets?|재게시|리트윗)\s*[:\-]?\s*([\d.,]+\s*[KMB천만억万]?))/i
-      );
+        .filter(Boolean)
+        .join(' | ');
 
       const timeEl = el.querySelector('time[datetime]');
       items.push({
@@ -355,10 +381,10 @@ async function evaluateXDom(page: BrowserPage): Promise<unknown> {
         url: href,
         text,
         created_at: timeEl?.getAttribute('datetime') || undefined,
-        impressions: impMatch ? impMatch[1] || impMatch[2] : 0,
-        likes: likeMatch ? likeMatch[1] || likeMatch[2] : 0,
-        replies: replyMatch ? replyMatch[1] || replyMatch[2] : 0,
-        reposts: repostMatch ? repostMatch[1] || repostMatch[2] : 0
+        impressions: extractMetric(ariaTokens, 'views?|impressions?|조회수?|노출') ?? 0,
+        likes: extractMetric(ariaTokens, 'likes?|마음에\\s*들어|좋아요') ?? 0,
+        replies: extractMetric(ariaTokens, 'repl(?:y|ies)|답글') ?? 0,
+        reposts: extractMetric(ariaTokens, 'reposts?|retweets?|재게시|리트윗') ?? 0
       });
     }
 

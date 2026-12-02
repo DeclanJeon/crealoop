@@ -828,3 +828,406 @@ test('X GraphQL nested payload and YouTube/X fetchOutliers work cleanly', async 
   assert.equal(outliers[0].metric_name, 'likes');
   assert.equal(outliers[0].metric_value, 1200);
 });
+
+test('X GraphQL metadata-only responses do not mask parser_error as empty ok', async () => {
+  const xp = new XProvider({ settleMs: 0 });
+
+  // Non-tweet Viewer / UserByScreenName metadata responses + broken DOM must return parser_error
+  const { driver: metaOnlyDriver } = createMockDriver({
+    url: 'https://x.com/i/account_analytics/content',
+    title: 'Post analytics / X',
+    jsonResponses: [
+      {
+        url: 'https://x.com/i/api/graphql/Viewer',
+        data: { data: { viewer: { user_results: { result: { rest_id: 'u-1' } } } } }
+      },
+      {
+        url: 'https://x.com/i/api/graphql/UserByScreenName',
+        data: { data: { user: { result: { rest_id: 'u-1', legacy: { screen_name: 'creator' } } } } }
+      }
+    ],
+    evaluateResult: null
+  });
+
+  const metaRes = await xp.collectOwnPosts({
+    lane: 'x-en',
+    laneConfig: { platform: 'x' },
+    credentials: {},
+    driver: metaOnlyDriver
+  });
+  assert.equal(metaRes.status, 'parser_error');
+
+  // Genuine empty timeline_v2.timeline.instructions still returns ok with []
+  const { driver: emptyTimelineDriver } = createMockDriver({
+    url: 'https://x.com/i/account_analytics/content',
+    title: 'Post analytics / X',
+    jsonResponses: [
+      {
+        url: 'https://x.com/i/api/graphql/UserTweets',
+        data: {
+          data: {
+            user: {
+              result: {
+                timeline_v2: {
+                  timeline: {
+                    instructions: [{ type: 'TimelineAddEntries', entries: [] }]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    ],
+    evaluateResult: null
+  });
+
+  const emptyRes = await xp.collectOwnPosts({
+    lane: 'x-en',
+    laneConfig: { platform: 'x' },
+    credentials: {},
+    driver: emptyTimelineDriver
+  });
+  assert.equal(emptyRes.status, 'ok');
+  assert.deepEqual(emptyRes.posts, []);
+});
+
+test('Instagram & Threads DOM fallbacks prefer outer article/pressable container over inner div wrapper', async () => {
+  interface FakeEl {
+    attrs: Record<string, string>;
+    text: string;
+    parent: FakeEl | null;
+    children: FakeEl[];
+    getAttribute(name: string): string | null;
+    matches(selector: string): boolean;
+    closest(selector: string): FakeEl | null;
+    querySelectorAll(selector: string): FakeEl[];
+    querySelector(selector: string): FakeEl | null;
+    get textContent(): string;
+  }
+
+  const makeEl = (
+    tag: string,
+    attrs: Record<string, string>,
+    text = '',
+    children: FakeEl[] = []
+  ): FakeEl => {
+    const el: FakeEl = {
+      attrs: { ...attrs, _tag: tag.toLowerCase() },
+      text,
+      parent: null,
+      children,
+      getAttribute(name: string) {
+        return name in this.attrs ? this.attrs[name] : null;
+      },
+      matches(selector: string) {
+        return selector
+          .split(',')
+          .map((s) => s.trim())
+          .some((part) => {
+            if (part === this.attrs._tag) return true;
+            const attrExact = part.match(/^\[([^=\]]+)="([^"]+)"\]$/);
+            if (attrExact) return this.attrs[attrExact[1]] === attrExact[2];
+            const attrSub = part.match(/^\[([^\]*]+)\*="([^"]+)"\]$/);
+            if (attrSub) return (this.attrs[attrSub[1]] || '').includes(attrSub[2]);
+            const attrPres = part.match(/^\[([^\]=*]+)\]$/);
+            if (attrPres) return attrPres[1] in this.attrs;
+            const tagAttr = part.match(/^([a-z]+)\[([^\]*]+)\*="([^"]+)"\]$/i);
+            if (tagAttr) {
+              return (
+                this.attrs._tag === tagAttr[1].toLowerCase() &&
+                (this.attrs[tagAttr[2]] || '').includes(tagAttr[3])
+              );
+            }
+            return false;
+          });
+      },
+      closest(selector: string) {
+        let cur: FakeEl | null = this;
+        while (cur) {
+          if (cur.matches(selector)) return cur;
+          cur = cur.parent;
+        }
+        return null;
+      },
+      querySelectorAll(selector: string) {
+        const out: FakeEl[] = [];
+        const walk = (node: FakeEl) => {
+          for (const child of node.children) {
+            if (child.matches(selector)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(selector: string) {
+        return this.querySelectorAll(selector)[0] ?? null;
+      },
+      get textContent(): string {
+        return [this.text, ...this.children.map((c) => c.textContent)].filter(Boolean).join(' ');
+      }
+    };
+    for (const c of children) c.parent = el;
+    return el;
+  };
+
+  const runWithFakeDocument = async <T>(
+    root: FakeEl,
+    fn: () => Promise<T>
+  ): Promise<T> => {
+    const prevDoc = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).document = {
+      body: { innerText: root.textContent },
+      querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+      querySelector: (sel: string) => root.querySelector(sel)
+    };
+    try {
+      return await fn();
+    } finally {
+      if (prevDoc === undefined) {
+        delete (globalThis as Record<string, unknown>).document;
+      } else {
+        (globalThis as Record<string, unknown>).document = prevDoc;
+      }
+    }
+  };
+
+  // Instagram: <article> holds reach/likes outside inner <div> wrapping <a href="/p/igDom1/">
+  const igAnchor = makeEl('a', { href: '/p/igDom1/' }, 'Nested IG Hook');
+  const igInnerDiv = makeEl('div', {}, '', [igAnchor]);
+  const igMetricsBtn = makeEl('span', { 'aria-label': 'reach 850 likes 42 comments 5' }, '');
+  const igArticle = makeEl('article', {}, '', [igInnerDiv, igMetricsBtn]);
+  const igRoot = makeEl('main', {}, '', [igArticle]);
+
+  const igDriver = new CdpDriver({
+    openPage: async () =>
+      ({
+        goto: async () => {},
+        evaluate: async (fnOrExpr: unknown) =>
+          typeof fnOrExpr === 'function' ? (fnOrExpr as () => unknown)() : null,
+        url: async () => 'https://www.instagram.com/creator/',
+        title: async () => 'Instagram',
+        bodyText: async () => '',
+        onJsonResponse: () => () => {},
+        close: async () => {}
+      }) as BrowserPage
+  });
+  const ig = new InstagramProvider({ settleMs: 0 });
+  const igRes = await runWithFakeDocument(igRoot, () =>
+    ig.collectOwnPosts({
+      lane: 'ig-en',
+      laneConfig: { platform: 'instagram', handle: 'creator' },
+      credentials: {},
+      driver: igDriver
+    })
+  );
+  assert.equal(igRes.status, 'ok');
+  assert.equal(igRes.posts.length, 1);
+  assert.equal(igRes.posts[0].snapshot.reach, 850);
+  assert.equal(igRes.posts[0].snapshot.likes, 42);
+
+  // Threads: [data-pressable-container] holds 조회/좋아요/답글 outside inner <div> wrapping <a href="/@u/post/thDom1">
+  const thAnchor = makeEl('a', { href: '/@u/post/thDom1' }, 'Threads DOM Hook');
+  const thInnerDiv = makeEl('div', {}, '', [thAnchor]);
+  const thMetricsBtn = makeEl('div', { role: 'button', 'aria-label': '조회 1.2K 좋아요 33 답글 9' }, '');
+  const thContainer = makeEl('div', { 'data-pressable-container': 'true' }, '', [
+    thInnerDiv,
+    thMetricsBtn
+  ]);
+  const thRoot = makeEl('main', {}, '', [thContainer]);
+
+  const thDriver = new CdpDriver({
+    openPage: async () =>
+      ({
+        goto: async () => {},
+        evaluate: async (fnOrExpr: unknown) =>
+          typeof fnOrExpr === 'function' ? (fnOrExpr as () => unknown)() : null,
+        url: async () => 'https://threads.com/insights',
+        title: async () => 'Insights • Threads',
+        bodyText: async () => '',
+        onJsonResponse: () => () => {},
+        close: async () => {}
+      }) as BrowserPage
+  });
+  const th = new ThreadsProvider({ settleMs: 0 });
+  const thRes = await runWithFakeDocument(thRoot, () =>
+    th.collectOwnPosts({
+      lane: 'threads-kr',
+      laneConfig: { platform: 'threads' },
+      credentials: {},
+      driver: thDriver
+    })
+  );
+  assert.equal(thRes.status, 'ok');
+  assert.equal(thRes.posts.length, 1);
+  assert.equal(thRes.posts[0].url, 'https://threads.com/@u/post/thDom1');
+  assert.equal(thRes.posts[0].snapshot.views, 1200);
+  assert.equal(thRes.posts[0].snapshot.replies, 9);
+});
+
+test('YouTube API mode returns parser_error on malformed .items and rejects missing pinned channel_id', async () => {
+  // 1) Malformed non-array .items on channels, playlistItems, search, and videos -> parser_error
+  const badChannelsYt = new YouTubeProvider({
+    fetchImpl: (async () => new Response(JSON.stringify({ kind: 'youtube#channelListResponse' }), { status: 200 })) as typeof fetch
+  });
+  const badChannelsRes = await badChannelsYt.collectOwnPosts({
+    lane: 'yt-en',
+    laneConfig: { platform: 'youtube' },
+    credentials: { youtube: { access_token: 'ya29.ok' } }
+  });
+  assert.equal(badChannelsRes.status, 'parser_error');
+
+  const badPlaylistYt = new YouTubeProvider({
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.includes('/youtube/v3/channels')) {
+        return new Response(
+          JSON.stringify({
+            items: [{ id: 'UC1', contentDetails: { relatedPlaylists: { uploads: 'UU1' } } }]
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ items: 'corrupt' }), { status: 200 });
+    }) as typeof fetch
+  });
+  assert.equal(
+    (
+      await badPlaylistYt.collectOwnPosts({
+        lane: 'yt-en',
+        laneConfig: { platform: 'youtube' },
+        credentials: { youtube: { access_token: 'ya29.ok' } }
+      })
+    ).status,
+    'parser_error'
+  );
+
+  const badSearchYt = new YouTubeProvider({
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.includes('/youtube/v3/channels')) {
+        return new Response(JSON.stringify({ items: [{ id: 'UC1' }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: null }), { status: 200 });
+    }) as typeof fetch
+  });
+  assert.equal(
+    (
+      await badSearchYt.collectOwnPosts({
+        lane: 'yt-en',
+        laneConfig: { platform: 'youtube' },
+        credentials: { youtube: { access_token: 'ya29.ok' } }
+      })
+    ).status,
+    'parser_error'
+  );
+
+  const badVideosYt = new YouTubeProvider({
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.includes('/youtube/v3/channels')) {
+        return new Response(
+          JSON.stringify({
+            items: [{ id: 'UC1', contentDetails: { relatedPlaylists: { uploads: 'UU1' } } }]
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('/youtube/v3/playlistItems')) {
+        return new Response(
+          JSON.stringify({ items: [{ contentDetails: { videoId: 'v1' } }] }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch
+  });
+  assert.equal(
+    (
+      await badVideosYt.collectOwnPosts({
+        lane: 'yt-en',
+        laneConfig: { platform: 'youtube' },
+        credentials: { youtube: { access_token: 'ya29.ok' } }
+      })
+    ).status,
+    'parser_error'
+  );
+
+  // 2) Explicitly pinned channel_id missing from mine=true and ?id=<pinnedId> must NOT fall back to channels[0]
+  const missingPinYt = new YouTubeProvider({
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.includes('mine=true')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'UC_WRONG',
+                snippet: { title: 'Wrong Channel' },
+                contentDetails: { relatedPlaylists: { uploads: 'UU_WRONG' } }
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('id=UC_MISSING')) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      }
+      throw new Error(`Unexpected fallback fetch to ${u}`);
+    }) as typeof fetch
+  });
+
+  const pinAuth = await missingPinYt.verifyAuth({
+    lane: 'yt-en',
+    laneConfig: { platform: 'youtube', channel_id: 'UC_MISSING' },
+    credentials: { youtube: { access_token: 'ya29.ok' } }
+  });
+  assert.equal(pinAuth.ok, false);
+  assert.match(pinAuth.reason ?? '', /UC_MISSING/);
+
+  const pinCollect = await missingPinYt.collectOwnPosts({
+    lane: 'yt-en',
+    laneConfig: { platform: 'youtube', channel_id: 'UC_MISSING' },
+    credentials: { youtube: { access_token: 'ya29.ok' } }
+  });
+  assert.equal(pinCollect.status, 'parser_error');
+  assert.match(pinCollect.error ?? '', /UC_MISSING/);
+
+  // 3) Pinned Brand channel absent from mine=true but resolved via ?id=<pinnedId> succeeds cleanly
+  const brandByIdYt = new YouTubeProvider({
+    fetchImpl: (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.includes('mine=true')) {
+        return new Response(JSON.stringify({ items: [{ id: 'UC_PERSONAL' }] }), { status: 200 });
+      }
+      if (u.includes('id=UC_BRAND')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'UC_BRAND',
+                snippet: { title: 'Brand Channel' },
+                contentDetails: { relatedPlaylists: { uploads: 'UU_BRAND' } }
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('playlistId=UU_BRAND')) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch
+  });
+
+  const brandCollect = await brandByIdYt.collectOwnPosts({
+    lane: 'yt-en',
+    laneConfig: { platform: 'youtube', channel_id: 'UC_BRAND' },
+    credentials: { youtube: { access_token: 'ya29.ok' } }
+  });
+  assert.equal(brandCollect.status, 'ok');
+  assert.deepEqual(brandCollect.posts, []);
+});
