@@ -6,7 +6,7 @@ import {
   runBrowserSessionAuth,
   type BrowserSessionAuthOptions
 } from '../auth/browser-auth.js';
-import { runGuidedYouTubeOAuth } from '../auth/guided-oauth.js';
+import { refreshGoogleOAuthToken, runGuidedYouTubeOAuth } from '../auth/guided-oauth.js';
 import {
   createBrowserDriver,
   type BrowserDriver,
@@ -93,6 +93,7 @@ export interface RunAuthResult {
   locale: Locale;
   message: string;
   repairedPlatforms?: string[];
+  apiExpiredPlatforms?: string[];
   channelId?: string;
   channels?: YouTubeChannelInfo[];
   maskedToken?: string;
@@ -240,38 +241,195 @@ async function resolveInteractiveAuthTarget(
   return { target, api: chosenMode === 'api' };
 }
 
+async function tryRefreshYouTubeCredentials(opts: {
+  credentialsPath: string;
+  creds: CrealoopCredentials;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  fetchImpl?: typeof fetch;
+}): Promise<boolean> {
+  const yt = opts.creds.youtube;
+  if (!yt?.refresh_token || !yt?.client_id || !yt?.client_secret) {
+    return false;
+  }
+  const clientId = resolveSecretValue(yt.client_id, opts.env);
+  const clientSecret = resolveSecretValue(yt.client_secret, opts.env);
+  const refreshToken = resolveSecretValue(yt.refresh_token, opts.env);
+  if (!clientId || !clientSecret || !refreshToken) {
+    return false;
+  }
+  try {
+    const tokens = await refreshGoogleOAuthToken(
+      { clientId, clientSecret, refreshToken },
+      opts.fetchImpl
+    );
+    const nextCreds: CrealoopCredentials = {
+      ...opts.creds,
+      youtube: {
+        ...yt,
+        access_token: tokens.accessToken,
+        ...(tokens.refreshToken ? { refresh_token: tokens.refreshToken } : {}),
+        ...(tokens.expiresAt ? { expires_at: tokens.expiresAt } : {})
+      }
+    };
+    saveCredentials(opts.credentialsPath, nextCreds, opts.platform);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function handleAuthRepair(opts: {
   healthPath: string;
+  credentialsPath: string;
   profile: ProfileConfig;
   creds: CrealoopCredentials;
   driver?: BrowserDriver;
   browserProfileDir: string;
   timeoutMs?: number;
+  fetchImpl?: typeof fetch;
   locale: Locale;
   env: NodeJS.ProcessEnv;
   platform: NodeJS.Platform;
 }): Promise<RunAuthResult> {
   const health = readHealthState(opts.healthPath);
   const expiredCredPlatforms = detectExpiredCredentialPlatforms(opts.creds);
-  const mergedAffected = Array.from(
-    new Set([...(health.affected_platforms ?? []), ...expiredCredPlatforms])
+  const apiExpiredSet = new Set<PlatformId>(expiredCredPlatforms);
+
+  const apiRepaired: PlatformId[] = [];
+  const apiNeedsManual: PlatformId[] = [];
+
+  for (const platform of expiredCredPlatforms) {
+    if (platform === 'youtube') {
+      const refreshed = await tryRefreshYouTubeCredentials({
+        credentialsPath: opts.credentialsPath,
+        creds: opts.creds,
+        env: opts.env,
+        platform: opts.platform,
+        fetchImpl: opts.fetchImpl
+      });
+      if (refreshed) {
+        apiRepaired.push('youtube');
+      } else {
+        apiNeedsManual.push('youtube');
+      }
+    } else {
+      apiNeedsManual.push(platform);
+    }
+  }
+
+  const healthAffected = (health.affected_platforms ?? []).filter((p) => p !== 'custom');
+  const browserAffected = healthAffected.filter((p) => !apiExpiredSet.has(p));
+  const browserLanes = Object.fromEntries(
+    Object.entries(opts.profile.lanes).filter(([, cfg]) => !apiExpiredSet.has(cfg.platform))
   );
 
-  const effectiveHealth: HealthState =
-    health.status === 'auth_expired' || mergedAffected.length === 0
-      ? health
-      : {
-          ...health,
-          status: 'auth_expired',
-          affected_platforms: mergedAffected
-        };
+  const shouldRunBrowserRepair =
+    health.status === 'auth_expired' &&
+    (healthAffected.length > 0
+      ? browserAffected.length > 0
+      : Object.keys(browserLanes).length > 0);
 
-  if (
-    effectiveHealth.status !== 'auth_expired' &&
-    (!effectiveHealth.affected_platforms || effectiveHealth.affected_platforms.length === 0)
-  ) {
+  let browserRepaired: string[] = [];
+  if (shouldRunBrowserRepair) {
+    const ownsDriver = !opts.driver;
+    const driver =
+      opts.driver ??
+      (await createBrowserDriver(opts.profile.browser_driver ?? 'auto', {
+        profileDir: opts.browserProfileDir,
+        env: opts.env,
+        platform: opts.platform
+      }));
+
+    try {
+      const browserHealth: HealthState =
+        healthAffected.length > 0
+          ? { ...health, affected_platforms: browserAffected }
+          : health;
+      browserRepaired = await runAuthRepair(browserHealth, browserLanes, driver, {
+        timeoutMs: opts.timeoutMs
+      });
+    } finally {
+      if (ownsDriver) {
+        await driver.close?.();
+      }
+    }
+  }
+
+  const allRepaired = Array.from(new Set<string>([...apiRepaired, ...browserRepaired]));
+  const repairedSet = new Set<string>(allRepaired);
+  const remainingAffected = Array.from(
+    new Set<PlatformId>([
+      ...healthAffected.filter((p) => !repairedSet.has(p)),
+      ...apiNeedsManual
+    ])
+  );
+
+  if (allRepaired.length > 0 || apiNeedsManual.length > 0 || health.status === 'auth_expired') {
+    let nextHealth: HealthState;
+    if (health.status === 'auth_expired') {
+      if (remainingAffected.length === 0 && apiNeedsManual.length === 0 && allRepaired.length > 0) {
+        nextHealth = {
+          status: 'ok',
+          consecutive_parser_failures: health.consecutive_parser_failures ?? 0,
+          updated_at: new Date().toISOString()
+        };
+      } else {
+        nextHealth = {
+          status: 'auth_expired',
+          consecutive_parser_failures: health.consecutive_parser_failures ?? 0,
+          ...(health.last_error !== undefined ? { last_error: health.last_error } : {}),
+          ...(remainingAffected.length > 0 ? { affected_platforms: remainingAffected } : {}),
+          updated_at: new Date().toISOString()
+        };
+      }
+    } else {
+      // Preserve non-auth health statuses (e.g. parser_error, circuit_breaker_tripped)
+      nextHealth = {
+        status: health.status,
+        consecutive_parser_failures: health.consecutive_parser_failures ?? 0,
+        ...(health.last_error !== undefined ? { last_error: health.last_error } : {}),
+        ...(remainingAffected.length > 0 ? { affected_platforms: remainingAffected } : {}),
+        updated_at: new Date().toISOString()
+      };
+    }
+
+    if (fs.existsSync(opts.healthPath) || health.status === 'auth_expired' || remainingAffected.length > 0) {
+      writeHealthState(opts.healthPath, nextHealth);
+    }
+  }
+
+  if (apiNeedsManual.length > 0) {
+    const guidance = apiNeedsManual.map((p) => `crealoop auth ${p} --api`).join(', ');
+    const prefix =
+      allRepaired.length > 0
+        ? `${t(opts.locale, 'auth.repair_done', { platforms: allRepaired.join(', ') })} `
+        : '';
+    return {
+      ok: false,
+      mode: 'repair',
+      target: 'repair',
+      locale: opts.locale,
+      repairedPlatforms: allRepaired,
+      apiExpiredPlatforms: apiNeedsManual,
+      message: `${prefix}Expired API credentials require renewal: run "${guidance}".`
+    };
+  }
+
+  if (allRepaired.length > 0) {
     return {
       ok: true,
+      mode: 'repair',
+      target: 'repair',
+      locale: opts.locale,
+      repairedPlatforms: allRepaired,
+      message: t(opts.locale, 'auth.repair_done', { platforms: allRepaired.join(', ') })
+    };
+  }
+
+  if (health.status === 'auth_expired') {
+    return {
+      ok: false,
       mode: 'repair',
       target: 'repair',
       locale: opts.locale,
@@ -280,62 +438,14 @@ async function handleAuthRepair(opts: {
     };
   }
 
-  const ownsDriver = !opts.driver;
-  const driver =
-    opts.driver ??
-    (await createBrowserDriver(opts.profile.browser_driver ?? 'auto', {
-      profileDir: opts.browserProfileDir,
-      env: opts.env,
-      platform: opts.platform
-    }));
-
-  try {
-    const repaired = await runAuthRepair(effectiveHealth, opts.profile.lanes, driver, {
-      timeoutMs: opts.timeoutMs
-    });
-
-    if (repaired.length === 0) {
-      return {
-        ok: false,
-        mode: 'repair',
-        target: 'repair',
-        locale: opts.locale,
-        repairedPlatforms: [],
-        message: t(opts.locale, 'auth.repair_none')
-      };
-    }
-
-    const remainingAffected = (effectiveHealth.affected_platforms ?? []).filter(
-      (p) => !repaired.includes(p)
-    );
-    const nextHealth: HealthState =
-      remainingAffected.length === 0
-        ? {
-            status: 'ok',
-            consecutive_parser_failures: health.consecutive_parser_failures ?? 0,
-            updated_at: new Date().toISOString()
-          }
-        : {
-            ...effectiveHealth,
-            status: 'auth_expired',
-            affected_platforms: remainingAffected,
-            updated_at: new Date().toISOString()
-          };
-    writeHealthState(opts.healthPath, nextHealth);
-
-    return {
-      ok: true,
-      mode: 'repair',
-      target: 'repair',
-      locale: opts.locale,
-      repairedPlatforms: repaired,
-      message: t(opts.locale, 'auth.repair_done', { platforms: repaired.join(', ') })
-    };
-  } finally {
-    if (ownsDriver) {
-      await driver.close?.();
-    }
-  }
+  return {
+    ok: true,
+    mode: 'repair',
+    target: 'repair',
+    locale: opts.locale,
+    repairedPlatforms: [],
+    message: t(opts.locale, 'auth.repair_none')
+  };
 }
 
 async function handleApiAuth(opts: {
@@ -575,11 +685,13 @@ export async function runAuth(opts: RunAuthOptions = {}): Promise<RunAuthResult>
   if (target === 'repair') {
     return handleAuthRepair({
       healthPath,
+      credentialsPath,
       profile,
       creds,
       driver: opts.driver,
       browserProfileDir: paths.browserProfileDir,
       timeoutMs: opts.timeoutMs,
+      fetchImpl: opts.fetchImpl,
       locale,
       env,
       platform

@@ -169,14 +169,20 @@ function captureClientSecretBaseline(downloadsDir: string): Map<string, FileFing
 
 /**
  * Watch `downloadsDir` for a newly created or modified `client_secret_*.json` file
- * (supporting both `installed` and `web` GCP OAuth JSON shapes) until `timeoutMs` expires.
+ * (supporting both `installed` and `web` GCP OAuth JSON shapes) until `timeoutMs` expires
+ * or `signal` is aborted.
  */
 export async function watchDownloadsClientSecret(
   downloadsDir: string,
-  timeoutMs: number = 180_000
+  timeoutMs: number = 180_000,
+  signal?: AbortSignal
 ): Promise<OAuthClientCredentials> {
   if (!fs.existsSync(downloadsDir) || !fs.statSync(downloadsDir).isDirectory()) {
     throw new Error(`Downloads directory does not exist: ${downloadsDir}`);
+  }
+
+  if (signal?.aborted) {
+    throw new Error('Downloads client_secret watcher aborted');
   }
 
   const baseline = captureClientSecretBaseline(downloadsDir);
@@ -186,8 +192,13 @@ export async function watchDownloadsClientSecret(
     let watcher: fs.FSWatcher | undefined;
     let pollTimer: NodeJS.Timeout | undefined;
     let timeoutTimer: NodeJS.Timeout | undefined;
+    let abortListener: (() => void) | undefined;
 
     const cleanup = () => {
+      if (signal && abortListener) {
+        signal.removeEventListener('abort', abortListener);
+        abortListener = undefined;
+      }
       if (watcher) {
         try {
           watcher.close();
@@ -280,6 +291,17 @@ export async function watchDownloadsClientSecret(
         new Error(`Timed out after ${timeoutMs}ms waiting for client_secret_*.json in ${downloadsDir}`)
       );
     }, Math.max(1, timeoutMs));
+
+    if (signal) {
+      abortListener = () => {
+        finishReject(new Error('Downloads client_secret watcher aborted'));
+      };
+      if (signal.aborted) {
+        abortListener();
+      } else {
+        signal.addEventListener('abort', abortListener, { once: true });
+      }
+    }
   });
 }
 
@@ -508,26 +530,11 @@ export function buildGoogleOAuthAuthorizeUrl(params: {
   return url.toString();
 }
 
-/** Exchange an OAuth 2.0 authorization code + PKCE `code_verifier` for access/refresh tokens. */
-export async function exchangeGoogleOAuthCode(
-  params: {
-    code: string;
-    clientId: string;
-    clientSecret: string;
-    redirectUri: string;
-    codeVerifier: string;
-  },
-  fetchImpl: typeof fetch = globalThis.fetch
+async function postGoogleTokenRequest(
+  body: URLSearchParams,
+  fetchImpl: typeof fetch,
+  operation: string
 ): Promise<GoogleOAuthTokens> {
-  const body = new URLSearchParams({
-    code: params.code,
-    client_id: params.clientId,
-    client_secret: params.clientSecret,
-    redirect_uri: params.redirectUri,
-    code_verifier: params.codeVerifier,
-    grant_type: 'authorization_code'
-  });
-
   const res = await fetchImpl(GOOGLE_OAUTH_TOKEN_URL, {
     method: 'POST',
     headers: {
@@ -549,7 +556,7 @@ export async function exchangeGoogleOAuthCode(
   if (!res.ok || !data) {
     const errCode = pickString(data?.error, data?.error_description);
     throw new Error(
-      `Google OAuth token exchange failed (HTTP ${res.status})${errCode ? `: ${errCode}` : ''}`
+      `Google OAuth ${operation} failed (HTTP ${res.status})${errCode ? `: ${errCode}` : ''}`
     );
   }
 
@@ -572,6 +579,65 @@ export async function exchangeGoogleOAuthCode(
     tokenType: pickString(data.token_type),
     scope: pickString(data.scope)
   };
+}
+
+/** Exchange an OAuth 2.0 authorization code + PKCE `code_verifier` for access/refresh tokens. */
+export async function exchangeGoogleOAuthCode(
+  params: {
+    code: string;
+    clientId: string;
+    clientSecret: string;
+    redirectUri: string;
+    codeVerifier: string;
+  },
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<GoogleOAuthTokens> {
+  const body = new URLSearchParams({
+    code: params.code,
+    client_id: params.clientId,
+    client_secret: params.clientSecret,
+    redirect_uri: params.redirectUri,
+    code_verifier: params.codeVerifier,
+    grant_type: 'authorization_code'
+  });
+  return postGoogleTokenRequest(body, fetchImpl, 'token exchange');
+}
+
+/** Refresh a Google OAuth 2.0 access token using a stored `refresh_token`. */
+export async function refreshGoogleOAuthToken(
+  params: {
+    clientId: string;
+    clientSecret: string;
+    refreshToken: string;
+  },
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<GoogleOAuthTokens> {
+  const body = new URLSearchParams({
+    client_id: params.clientId,
+    client_secret: params.clientSecret,
+    refresh_token: params.refreshToken,
+    grant_type: 'refresh_token'
+  });
+  return postGoogleTokenRequest(body, fetchImpl, 'token refresh');
+}
+
+/** Resolve a credential string and throw explicitly when an `"env:VAR_NAME"` target is unset. */
+export function resolveConfiguredSecretOrThrow(
+  raw: string,
+  fieldName: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  if (!raw) return '';
+  const resolved = resolveSecretValue(raw, env);
+  if (!resolved && raw.startsWith('env:')) {
+    const varName = raw.slice(4).trim();
+    throw new Error(
+      varName
+        ? `Environment variable "${varName}" referenced by ${fieldName} is not set or empty.`
+        : `Invalid empty env: reference in ${fieldName}.`
+    );
+  }
+  return resolved;
 }
 
 async function fetchAuthorizedYouTubeChannels(
@@ -634,15 +700,23 @@ export async function runGuidedYouTubeOAuth(
 
   const storedClientIdRaw = opts.clientId ?? existingCreds.youtube?.client_id ?? '';
   const storedClientSecretRaw = opts.clientSecret ?? existingCreds.youtube?.client_secret ?? '';
-  let resolvedClientId = resolveSecretValue(storedClientIdRaw, env) || storedClientIdRaw;
-  let resolvedClientSecret =
-    resolveSecretValue(storedClientSecretRaw, env) || storedClientSecretRaw;
+  let resolvedClientId = resolveConfiguredSecretOrThrow(
+    storedClientIdRaw,
+    'youtube.client_id',
+    env
+  );
+  let resolvedClientSecret = resolveConfiguredSecretOrThrow(
+    storedClientSecretRaw,
+    'youtube.client_secret',
+    env
+  );
 
   let persistedClientId = storedClientIdRaw;
   let persistedClientSecret = storedClientSecretRaw;
 
   if (!resolvedClientId || !resolvedClientSecret) {
-    const watchPromise = watchDownloadsClientSecret(downloadsDir, timeoutMs);
+    const watchAbort = new AbortController();
+    const watchPromise = watchDownloadsClientSecret(downloadsDir, timeoutMs, watchAbort.signal);
     watchPromise.catch(() => {});
 
     const openLink = async (url: string) => {
@@ -653,23 +727,27 @@ export async function runGuidedYouTubeOAuth(
       }
     };
 
-    opts.onStatus?.(
-      `Enable YouTube Data API v3 & Analytics API, then download OAuth client JSON to ${downloadsDir}`
-    );
-    await openLink(GCP_YOUTUBE_DEEP_LINKS.dataApi);
-    await openLink(GCP_YOUTUBE_DEEP_LINKS.analyticsApi);
-
     let imported: OAuthClientCredentials;
-    if (opts.openUrl) {
-      await opts.openUrl(GCP_YOUTUBE_DEEP_LINKS.credentials);
-      imported = await watchPromise;
-    } else if (opts.driver) {
-      imported = await opts.driver.withTempPage(
-        GCP_YOUTUBE_DEEP_LINKS.credentials,
-        async () => watchPromise
+    try {
+      opts.onStatus?.(
+        `Enable YouTube Data API v3 & Analytics API, then download OAuth client JSON to ${downloadsDir}`
       );
-    } else {
-      imported = await watchPromise;
+      await openLink(GCP_YOUTUBE_DEEP_LINKS.dataApi);
+      await openLink(GCP_YOUTUBE_DEEP_LINKS.analyticsApi);
+
+      if (opts.openUrl) {
+        await opts.openUrl(GCP_YOUTUBE_DEEP_LINKS.credentials);
+        imported = await watchPromise;
+      } else if (opts.driver) {
+        imported = await opts.driver.withTempPage(
+          GCP_YOUTUBE_DEEP_LINKS.credentials,
+          async () => watchPromise
+        );
+      } else {
+        imported = await watchPromise;
+      }
+    } finally {
+      watchAbort.abort();
     }
 
     resolvedClientId = imported.clientId;
@@ -695,7 +773,10 @@ export async function runGuidedYouTubeOAuth(
   );
   callbackPromise.catch(() => {});
 
-  const redirectUri = await listeningPromise;
+  const redirectUri = await Promise.race([
+    listeningPromise,
+    callbackPromise.then((res) => res.redirectUri)
+  ]);
   const authUrl = buildGoogleOAuthAuthorizeUrl({
     clientId: resolvedClientId,
     redirectUri,
@@ -716,6 +797,7 @@ export async function runGuidedYouTubeOAuth(
     }
   } catch (err) {
     abortController.abort();
+    await callbackPromise.catch(() => {});
     throw err;
   }
 

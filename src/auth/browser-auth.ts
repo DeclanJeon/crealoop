@@ -77,9 +77,17 @@ export async function isBrowserSessionAuthenticated(
   page?: BrowserPage
 ): Promise<boolean> {
   if (!page) return false;
-  const url = typeof page.url === 'function' ? await page.url() : '';
-  const title = typeof page.title === 'function' ? await page.title() : '';
-  const bodyText = typeof page.bodyText === 'function' ? await page.bodyText() : '';
+  let url = '';
+  let title = '';
+  let bodyText = '';
+  try {
+    url = typeof page.url === 'function' ? await page.url() : '';
+    title = typeof page.title === 'function' ? await page.title() : '';
+    bodyText = typeof page.bodyText === 'function' ? await page.bodyText() : '';
+  } catch {
+    // Transient navigation/execution-context errors occur during 2FA/OAuth redirects; keep polling.
+    return false;
+  }
 
   if (!url || url === 'about:blank') {
     return false;

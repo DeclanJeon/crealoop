@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -11,12 +12,16 @@ import {
   runLocalOAuthCallback,
   watchDownloadsClientSecret
 } from '../src/auth/guided-oauth.js';
-import { runAuthRepair, runBrowserSessionAuth } from '../src/auth/browser-auth.js';
+import {
+  isBrowserSessionAuthenticated,
+  runAuthRepair,
+  runBrowserSessionAuth
+} from '../src/auth/browser-auth.js';
 import { runAuth } from '../src/commands/auth.js';
 import { runInit } from '../src/commands/init.js';
 import { runCli } from '../src/cli.js';
 import { loadConfig } from '../src/core/config.js';
-import { loadCredentials } from '../src/core/credentials.js';
+import { loadCredentials, saveCredentials } from '../src/core/credentials.js';
 import type { BrowserDriver, BrowserPage } from '../src/browser/driver.js';
 import type { HealthState } from '../src/types.js';
 
@@ -440,4 +445,232 @@ test('runAuth and CLI auth subcommand handle repair and --api token verification
     process.stdout.write = origWrite;
     process.stderr.write = origErr;
   }
+});
+
+test('runGuidedYouTubeOAuth rejects EADDRINUSE without deadlocking, rejects unset env:VAR, and cleans up watcher on early failure', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-oauth-err-ws-'));
+  const dlDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-oauth-err-dl-'));
+  const initRes = await runInit({
+    workspace: ws,
+    lanes: { 'yt-en': { platform: 'youtube' } },
+    nonInteractive: true
+  });
+
+  // 1) Early bind error (EADDRINUSE) must reject immediately instead of hanging listeningPromise
+  const busyServer = http.createServer((_req, res) => res.end('busy'));
+  await new Promise<void>((resolve) => busyServer.listen(19338, '127.0.0.1', resolve));
+  let hangTimer: NodeJS.Timeout | undefined;
+  try {
+    await assert.rejects(
+      () =>
+        Promise.race([
+          runGuidedYouTubeOAuth({
+            credentialsPath: initRes.credentialsPath,
+            configPath: initRes.configPath,
+            downloadsDir: dlDir,
+            clientId: 'cid-123',
+            clientSecret: 'csec-456',
+            callbackPort: 19338,
+            timeoutMs: 5000,
+            openUrl: async () => {}
+          }),
+          new Promise<never>((_resolve, reject) => {
+            hangTimer = setTimeout(() => reject(new Error('TEST_DEADLOCK_TIMEOUT')), 800);
+          })
+        ]),
+      /EADDRINUSE/i
+    );
+  } finally {
+    if (hangTimer) clearTimeout(hangTimer);
+    await new Promise<void>((resolve) => busyServer.close(() => resolve()));
+  }
+
+  // 2) Unset env:VAR_NAME must throw explicit error instead of falling back to literal "env:..."
+  let openedOnMissingEnv = false;
+  await assert.rejects(
+    () =>
+      runGuidedYouTubeOAuth({
+        credentialsPath: initRes.credentialsPath,
+        configPath: initRes.configPath,
+        downloadsDir: dlDir,
+        clientId: 'env:MISSING_YT_CLIENT_ID',
+        clientSecret: 'env:MISSING_YT_CLIENT_SECRET',
+        env: {},
+        openUrl: async () => {
+          openedOnMissingEnv = true;
+        }
+      }),
+    /MISSING_YT_CLIENT_ID/
+  );
+  assert.equal(openedOnMissingEnv, false);
+
+  // 3) Early openUrl/browser failure must abort watchDownloadsClientSecret watcher/timers immediately
+  const abortCtrl = new AbortController();
+  setTimeout(() => abortCtrl.abort(), 30);
+  await assert.rejects(
+    () => watchDownloadsClientSecret(dlDir, 60_000, abortCtrl.signal),
+    /aborted/i
+  );
+
+  await assert.rejects(
+    () =>
+      runGuidedYouTubeOAuth({
+        credentialsPath: initRes.credentialsPath,
+        configPath: initRes.configPath,
+        downloadsDir: dlDir,
+        timeoutMs: 60_000,
+        openUrl: async () => {
+          throw new Error('browser open failed early');
+        }
+      }),
+    /browser open failed early/i
+  );
+});
+
+test('isBrowserSessionAuthenticated swallows transient navigation errors during 2FA/OAuth redirects', async () => {
+  let checks = 0;
+  const redirectingPage = {
+    url: async () => {
+      checks += 1;
+      if (checks === 1) throw new Error('Execution context was destroyed, most likely because of a navigation');
+      return 'https://studio.youtube.com/channel/UCnavOk123';
+    },
+    title: async () => {
+      if (checks === 2) throw new Error('Cannot find context with specified id');
+      return 'YouTube Studio';
+    },
+    bodyText: async () => 'Dashboard'
+  } as unknown as BrowserPage;
+
+  assert.equal(await isBrowserSessionAuthenticated('youtube', redirectingPage), false);
+  assert.equal(await isBrowserSessionAuthenticated('youtube', redirectingPage), false);
+  assert.equal(await isBrowserSessionAuthenticated('youtube', redirectingPage), true);
+});
+
+test('handleAuthRepair merges health + API expiry, refreshes YouTube OAuth, guides manual API renewal, and preserves parser_error/circuit_breaker status', async () => {
+  // Case A: health.status === 'auth_expired' (affected_platforms: ['x']) + expired YouTube refresh_token + expired Instagram token
+  const wsA = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-repair-a-'));
+  const initA = await runInit({
+    workspace: wsA,
+    lanes: {
+      'x-en': { platform: 'x' },
+      'yt-en': { platform: 'youtube' },
+      'ig-en': { platform: 'instagram' }
+    },
+    nonInteractive: true
+  });
+
+  saveCredentials(initA.credentialsPath, {
+    youtube: {
+      client_id: 'yt-cid',
+      client_secret: 'yt-csec',
+      access_token: 'ya29.expired',
+      refresh_token: '1//valid-refresh',
+      expires_at: '2020-01-01T00:00:00Z'
+    },
+    instagram: {
+      access_token: 'ig-expired',
+      expires_at: '2020-01-01T00:00:00Z'
+    }
+  });
+
+  const healthPathA = path.join(initA.stateDir, 'queue', 'health.json');
+  fs.writeFileSync(
+    healthPathA,
+    JSON.stringify({
+      status: 'auth_expired',
+      consecutive_parser_failures: 0,
+      affected_platforms: ['x'],
+      updated_at: '2026-12-03T00:00:00Z'
+    })
+  );
+
+  const openedA: string[] = [];
+  const driverA = {
+    kind: 'cdp',
+    withTempPage: async (url: string, fn: (p: BrowserPage) => Promise<any>) => {
+      openedA.push(url);
+      return fn({} as BrowserPage);
+    },
+    onJsonResponse: () => () => {},
+    waitForLoggedIn: async () => true
+  } as unknown as BrowserDriver;
+
+  let refreshedWithToken = false;
+  const resA = await runAuth({
+    workspace: wsA,
+    target: 'repair',
+    driver: driverA,
+    fetchImpl: async (url, init) => {
+      if (String(url) === 'https://oauth2.googleapis.com/token') {
+        const body = String(init?.body ?? '');
+        assert.match(body, /grant_type=refresh_token/);
+        assert.match(body, /refresh_token=1%2F%2Fvalid-refresh/);
+        refreshedWithToken = true;
+        return new Response(
+          JSON.stringify({ access_token: 'ya29.refreshed-new', expires_in: 3600 }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected fetch: ${String(url)}`);
+    }
+  });
+
+  assert.equal(refreshedWithToken, true);
+  assert.equal(loadCredentials(initA.credentialsPath).youtube?.access_token, 'ya29.refreshed-new');
+  // Browser opened ONLY for 'x', never for API-expired 'instagram' or refreshed 'youtube'
+  assert.equal(openedA.length, 1);
+  assert.match(openedA[0], /x\.com/i);
+  assert.deepEqual(resA.repairedPlatforms?.sort(), ['x', 'youtube']);
+  assert.deepEqual(resA.apiExpiredPlatforms, ['instagram']);
+  assert.match(resA.message, /crealoop auth instagram --api/);
+  assert.equal(resA.ok, false);
+
+  const nextHealthA = JSON.parse(fs.readFileSync(healthPathA, 'utf8')) as HealthState;
+  assert.equal(nextHealthA.status, 'auth_expired');
+  assert.deepEqual(nextHealthA.affected_platforms, ['instagram']);
+
+  // Case B: health.status === 'circuit_breaker_tripped' + expired YouTube refresh_token must NOT reset status to 'ok'
+  const wsB = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-repair-b-'));
+  const initB = await runInit({
+    workspace: wsB,
+    lanes: { 'yt-en': { platform: 'youtube' } },
+    nonInteractive: true
+  });
+  saveCredentials(initB.credentialsPath, {
+    youtube: {
+      client_id: 'yt-cid',
+      client_secret: 'yt-csec',
+      access_token: 'ya29.expired',
+      refresh_token: '1//valid-refresh',
+      expires_at: '2020-01-01T00:00:00Z'
+    }
+  });
+  const healthPathB = path.join(initB.stateDir, 'queue', 'health.json');
+  fs.writeFileSync(
+    healthPathB,
+    JSON.stringify({
+      status: 'circuit_breaker_tripped',
+      consecutive_parser_failures: 3,
+      last_error: 'DOM selector failed',
+      affected_platforms: ['youtube'],
+      updated_at: '2026-12-03T00:00:00Z'
+    })
+  );
+
+  const resB = await runAuth({
+    workspace: wsB,
+    target: 'repair',
+    driver: driverA,
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ access_token: 'ya29.refreshed-b', expires_in: 3600 }), {
+        status: 200
+      })
+  });
+  assert.equal(resB.ok, true);
+  assert.deepEqual(resB.repairedPlatforms, ['youtube']);
+  const nextHealthB = JSON.parse(fs.readFileSync(healthPathB, 'utf8')) as HealthState;
+  assert.equal(nextHealthB.status, 'circuit_breaker_tripped');
+  assert.equal(nextHealthB.consecutive_parser_failures, 3);
+  assert.equal(nextHealthB.last_error, 'DOM selector failed');
 });
