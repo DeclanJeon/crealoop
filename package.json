@@ -4,6 +4,26 @@
   "description": "Open-source BYOC interactive CLI for closed-loop content learning across social platforms",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DeclanJeon/crealoop.git"
+  },
+  "homepage": "https://github.com/DeclanJeon/crealoop#readme",
+  "bugs": {
+    "url": "https://github.com/DeclanJeon/crealoop/issues"
+  },
+  "keywords": [
+    "cli",
+    "sns",
+    "youtube",
+    "instagram",
+    "x",
+    "threads",
+    "analytics",
+    "byoc",
+    "learning-loop",
+    "second-brain"
+  ],
   "engines": {
     "node": ">=20"
   },
