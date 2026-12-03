@@ -11,15 +11,22 @@ import {
   writeJsonl,
   writeYamlFile
 } from '../core/state.js';
+import { createDecisionAdapter } from '../decision/openrouter-jev.js';
 import { createLlmAdapter } from '../llm/adapters.js';
 import { buildReviewPrompt, parseReviewOutput } from '../llm/contract.js';
 import { syncMemoryMirror } from '../memory/mirror.js';
 import { inferPlatformFromLane, prefetchOutliers } from '../providers/outliers.js';
 import { getProvider } from '../providers/registry.js';
+import {
+  crossCheckReviewWithJev,
+  type ReviewCrossCheckResult
+} from '../qa/semantic-gates.js';
 import type {
   AntiPatternEntry,
   CrealoopConfig,
   CrealoopCredentials,
+  DecisionAdapter,
+  DecisionThresholds,
   HealthState,
   LaneConfig,
   LlmAdapter,
@@ -42,6 +49,8 @@ export interface ReviewOptions {
   config?: CrealoopConfig;
   credentials?: CrealoopCredentials;
   llmAdapter?: LlmAdapter;
+  decisionAdapter?: DecisionAdapter;
+  decisionThresholds?: DecisionThresholds;
   providerAdapters?: Map<string, ProviderAdapter>;
   mode?: 'queue-only' | 'auto';
   dryRun?: boolean;
@@ -75,6 +84,7 @@ export interface ReviewResult {
   failedIds?: string[];
   proposalPath?: string;
   output?: ReviewOutput;
+  decisionCrossCheck?: ReviewCrossCheckResult;
 }
 
 interface CompostRecord {
@@ -465,6 +475,12 @@ export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
   const allQueue = readJsonl<PendingReviewItem>(queuePath);
   const selected = selectPendingBatch(allQueue, opts.lanes, maxPerLane);
 
+  const resolvedDecisionAdapter =
+    opts.decisionAdapter ??
+    (opts.config
+      ? createDecisionAdapter(opts.config, opts.credentials ?? {}, { profileName: opts.profileName })
+      : undefined);
+
   // Zero-key bridge: --apply <file> validates ReviewOutput before acquiring lock/mutating
   if (opts.applyPath) {
     const raw = fs.readFileSync(opts.applyPath, 'utf8');
@@ -472,9 +488,25 @@ export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
 
     const release = acquireStateLock(opts.stateDir);
     try {
+      let decisionCrossCheck: ReviewCrossCheckResult | undefined;
       const { proposalPath } = await withStateRollback(
         opts.stateDir,
-        async () => applyReviewMutations(opts.stateDir, opts.lanes, selected, output, nowIso),
+        async () => {
+          if (resolvedDecisionAdapter && resolvedDecisionAdapter.id !== 'none') {
+            const applyBundle = buildBundle(opts.stateDir, opts.lanes, selected, opts.outliersByLane);
+            decisionCrossCheck = await crossCheckReviewWithJev(
+              applyBundle,
+              output,
+              resolvedDecisionAdapter,
+              {
+                thresholds: opts.decisionThresholds,
+                stateDir: opts.stateDir,
+                nowIso
+              }
+            );
+          }
+          return applyReviewMutations(opts.stateDir, opts.lanes, selected, output, nowIso);
+        },
         { lanes: opts.lanes }
       );
 
@@ -492,7 +524,8 @@ export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
         ok: true,
         processed: selected.length,
         proposalPath,
-        output
+        output,
+        ...(decisionCrossCheck ? { decisionCrossCheck } : {})
       };
     } finally {
       release();
@@ -627,6 +660,7 @@ export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
   try {
     let parsedOutput: ReviewOutput | undefined;
     let proposalPath: string | undefined;
+    let decisionCrossCheck: ReviewCrossCheckResult | undefined;
 
     try {
       await withStateRollback(
@@ -634,6 +668,18 @@ export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
         async () => {
           const rawResponse = await adapter.complete(prompt, llmCtx);
           parsedOutput = parseReviewOutput(rawResponse);
+          if (resolvedDecisionAdapter && resolvedDecisionAdapter.id !== 'none') {
+            decisionCrossCheck = await crossCheckReviewWithJev(
+              bundle,
+              parsedOutput,
+              resolvedDecisionAdapter,
+              {
+                thresholds: opts.decisionThresholds,
+                stateDir: opts.stateDir,
+                nowIso
+              }
+            );
+          }
           const applied = applyReviewMutations(
             opts.stateDir,
             opts.lanes,
@@ -672,7 +718,8 @@ export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
       mode: 'auto',
       processed: selected.length,
       proposalPath,
-      output: parsedOutput
+      output: parsedOutput,
+      ...(decisionCrossCheck ? { decisionCrossCheck } : {})
     };
   } finally {
     release();

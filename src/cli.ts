@@ -19,10 +19,12 @@ import { getActiveProfile, loadConfig } from './core/config.js';
 import { loadCredentials } from './core/credentials.js';
 import { resolveCrealoopPaths } from './core/paths.js';
 import { readJsonl } from './core/state.js';
+import { createDecisionAdapter } from './decision/openrouter-jev.js';
 import { detectLocale, t } from './i18n/index.js';
 import type { OsSchedulerDriver } from './scheduler/index.js';
 import type {
   CrealoopConfig,
+  DecisionAdapter,
   HealthState,
   Locale,
   NormalizedPostSnapshot,
@@ -43,14 +45,18 @@ function printHelp(locale: Locale): void {
     'Commands:',
     '  init       Initialize workspace/global config, 0600 credentials, state, and .gitignore',
     '  auth       Authenticate browser sessions, repair expired auth, or set up API/OAuth',
-    '  draft      Stage 0: Preload memory, lock prediction & run G-DEMAND/G-ANTI/G-HOOK',
+    '  draft      Stage 0: Preload memory, lock prediction & run G-DEMAND/G-ANTI/G-HOOK (+ Jev QA)',
     '  collect    Stage 1: Collect metrics (--csv <file> | --manual <json>), bind & score',
-    '  review     Stage 2: Diagnose misses/outliers with redaction & rollback safety',
+    '  review     Stage 2: Diagnose misses/outliers with redaction, rollback & Jev cross-check',
     '  memory     Stage 3: Sync or show Second Brain Markdown mirror (sync | show)',
     '  provider   Manage extensible provider slots (list | add | test)',
     '  schedule   Manage OS automation (install | status | remove | watch)',
-    '  doctor     Inspect config, 0600 credentials, stateCheck, pause flag & LLM health',
+    '  doctor     Inspect config, 0600 credentials, stateCheck, pause flag, LLM & Jev health',
     '  demo       Run isolated 10-second closed-loop sandbox without auth',
+    '',
+    'Draft options:',
+    '  --thumbnail <path>  Attach PNG/JPEG/WebP thumbnail for semantic G-HOOK check (or text fallback)',
+    '  --strict-judge      Fail draft if configured Jev semantic judge is unavailable or errors',
     '',
     'Global options:',
     '  --workspace <dir>   Use local <dir>/.crealoop workspace',
@@ -115,6 +121,45 @@ function readDashboardBannerStats(stateDir: string): {
   return { status, pending, hitRate };
 }
 
+function resolveOptionalDecisionAdapter(
+  workspace?: string,
+  profileName?: string
+): DecisionAdapter | undefined {
+  try {
+    const paths = resolveCrealoopPaths({ workspace });
+    if (!fs.existsSync(paths.configPath)) return undefined;
+    const config = loadConfig(paths.configPath);
+    const creds = loadCredentials(paths.credentialsPath);
+    return createDecisionAdapter(config, creds, { profileName });
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveDraftThumbnailInputs(
+  thumbnailFlag: unknown,
+  thumbnailTextFlag: unknown
+): { thumbnailPath?: string; thumbnailText?: string } {
+  let thumbnailPath: string | undefined;
+  let thumbnailText = typeof thumbnailTextFlag === 'string' ? thumbnailTextFlag : undefined;
+  if (typeof thumbnailFlag === 'string' && thumbnailFlag.trim().length > 0) {
+    const trimmed = thumbnailFlag.trim();
+    const looksLikeImagePath = /\.(png|jpe?g|webp)$/i.test(trimmed);
+    let isExistingFile = false;
+    try {
+      isExistingFile = fs.existsSync(trimmed) && fs.statSync(trimmed).isFile();
+    } catch {
+      isExistingFile = false;
+    }
+    if (looksLikeImagePath || isExistingFile) {
+      thumbnailPath = trimmed;
+    } else if (!thumbnailText) {
+      thumbnailText = trimmed;
+    }
+  }
+  return { thumbnailPath, thumbnailText };
+}
+
 function loadRuntimeContext(opts: {
   workspace?: string;
   profileName?: string;
@@ -122,6 +167,7 @@ function loadRuntimeContext(opts: {
 }): {
   paths: ReturnType<typeof resolveCrealoopPaths>;
   config: CrealoopConfig;
+  creds: ReturnType<typeof loadCredentials>;
   profile: ProfileConfig;
   stateDir: string;
   lanes: string[];
@@ -134,11 +180,12 @@ function loadRuntimeContext(opts: {
     );
   }
   const config = loadConfig(paths.configPath);
+  const creds = loadCredentials(paths.credentialsPath);
   const profile = getActiveProfile(config, opts.profileName);
   const stateDir = profile.state_dir ?? paths.stateDir;
   const lanes = Object.keys(profile.lanes);
   const locale = detectLocale(process.env, opts.langOverride ?? config.locale);
-  return { paths, config, profile, stateDir, lanes, locale };
+  return { paths, config, creds, profile, stateDir, lanes, locale };
 }
 
 export interface InteractivePrompter {
@@ -220,7 +267,8 @@ export async function runInteractiveMenu(opts: {
   if (action === 'doctor') {
     const res = await runDoctor({
       workspace: opts.workspace,
-      profileName: opts.profileName
+      profileName: opts.profileName,
+      decisionAdapter: resolveOptionalDecisionAdapter(opts.workspace, opts.profileName)
     });
     for (const check of res.checks) {
       process.stdout.write(`[${check.status.toUpperCase()}] ${check.name}: ${check.detail}\n`);
@@ -252,14 +300,18 @@ export async function runInteractiveMenu(opts: {
   }
 
   if (action === 'review') {
-    const creds = loadCredentials(ctx.paths.credentialsPath);
+    const decisionAdapter = createDecisionAdapter(ctx.config, ctx.creds, {
+      profileName: opts.profileName
+    });
     const res = await runReview({
       stateDir: ctx.stateDir,
       memoryRoot: ctx.profile.memory_root,
       lanes: ctx.lanes,
       profileName: opts.profileName,
       config: ctx.config,
-      credentials: creds,
+      credentials: ctx.creds,
+      decisionAdapter,
+      decisionThresholds: ctx.profile.decision?.thresholds,
       mode: ctx.profile.review_mode ?? 'auto',
       maxReviewsPerRun: ctx.profile.max_reviews_per_run,
       pauseFilePath: ctx.paths.pauseFilePath,
@@ -295,6 +347,9 @@ export async function runInteractiveMenu(opts: {
     const kill = await ui.text({ message: 'Kill condition', initialValue: 'impressions < 300' });
     if (ui.isCancel(kill)) return 0;
 
+    const decisionAdapter = createDecisionAdapter(ctx.config, ctx.creds, {
+      profileName: opts.profileName
+    });
     const draftRes = await runDraft({
       stateDir: ctx.stateDir,
       memoryRoot: ctx.profile.memory_root,
@@ -309,7 +364,10 @@ export async function runInteractiveMenu(opts: {
       kill_condition: String(kill),
       kpi: laneConfig.kpi,
       golden_window_hours: laneConfig.golden_window_hours,
-      locale: ctx.locale
+      locale: ctx.locale,
+      decisionAdapter,
+      decisionThresholds: ctx.profile.decision?.thresholds,
+      strictJudge: ctx.profile.decision?.strict
     });
     if (!draftRes.ok) {
       const reasons = draftRes.qaResults
@@ -417,6 +475,8 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
       kpi: { type: 'string' },
       title: { type: 'string' },
       thumbnail: { type: 'string' },
+      'thumbnail-text': { type: 'string' },
+      'strict-judge': { type: 'boolean' },
       opening: { type: 'string' },
       duration: { type: 'string' },
       csv: { type: 'string' },
@@ -508,7 +568,8 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
       const res = await runDoctor({
         workspace: workspaceOpt,
         profileName: profileOpt,
-        json: Boolean(values.json)
+        json: Boolean(values.json),
+        decisionAdapter: resolveOptionalDecisionAdapter(workspaceOpt, profileOpt)
       });
       if (values.json && res.json) {
         process.stdout.write(`${res.json}\n`);
@@ -549,6 +610,14 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
         return Number.isFinite(n) ? n : undefined;
       };
 
+      const decisionAdapter = createDecisionAdapter(ctx.config, ctx.creds, {
+        profileName: profileOpt
+      });
+      const { thumbnailPath, thumbnailText } = resolveDraftThumbnailInputs(
+        values.thumbnail,
+        values['thumbnail-text']
+      );
+
       const res = await runDraft({
         stateDir: ctx.stateDir,
         memoryRoot: ctx.profile.memory_root,
@@ -563,11 +632,15 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
         kill_condition: typeof values.kill === 'string' ? values.kill : undefined,
         kpi: typeof values.kpi === 'string' ? values.kpi : laneConfig?.kpi,
         title: typeof values.title === 'string' ? values.title : undefined,
-        thumbnail_text: typeof values.thumbnail === 'string' ? values.thumbnail : undefined,
+        thumbnail_text: thumbnailText,
+        thumbnailPath,
         opening_3s: typeof values.opening === 'string' ? values.opening : undefined,
         duration_sec: numOrUndef(values.duration),
         golden_window_hours: laneConfig?.golden_window_hours,
-        locale: ctx.locale
+        locale: ctx.locale,
+        decisionAdapter,
+        decisionThresholds: ctx.profile.decision?.thresholds,
+        strictJudge: Boolean(values['strict-judge']) || Boolean(ctx.profile.decision?.strict)
       });
 
       if (!res.ok) {
@@ -668,7 +741,6 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
         profileName: profileOpt,
         langOverride: langOpt
       });
-      const creds = loadCredentials(ctx.paths.credentialsPath);
       const lanes =
         typeof values.lane === 'string' ? [values.lane] : ctx.lanes;
       const mode =
@@ -677,6 +749,9 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
           : values.mode === 'auto'
             ? 'auto'
             : (ctx.profile.review_mode ?? 'auto');
+      const decisionAdapter = createDecisionAdapter(ctx.config, ctx.creds, {
+        profileName: profileOpt
+      });
 
       const res = await runReview({
         stateDir: ctx.stateDir,
@@ -684,7 +759,9 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
         lanes,
         profileName: profileOpt,
         config: ctx.config,
-        credentials: creds,
+        credentials: ctx.creds,
+        decisionAdapter,
+        decisionThresholds: ctx.profile.decision?.thresholds,
         mode,
         dryRun: Boolean(values['dry-run']),
         dryRunPrompt: Boolean(values['dry-run-prompt']),
@@ -719,6 +796,19 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
       if (!res.ok) {
         process.stderr.write(`${t(ctx.locale, 'review.rolled_back')} (${res.error ?? ''})\n`);
         return 1;
+      }
+      if (res.decisionCrossCheck) {
+        for (const warning of res.decisionCrossCheck.warnings) {
+          process.stdout.write(`${t(ctx.locale, 'review.decision_warning', { warning })}\n`);
+        }
+        if (res.decisionCrossCheck.downgradedRules.length > 0) {
+          process.stdout.write(
+            `${t(ctx.locale, 'review.decision_downgraded', {
+              count: res.decisionCrossCheck.downgradedRules.length,
+              rules: res.decisionCrossCheck.downgradedRules.join(', ')
+            })}\n`
+          );
+        }
       }
       process.stdout.write(
         `${t(ctx.locale, 'review.done', { processed: res.processed })}\n`

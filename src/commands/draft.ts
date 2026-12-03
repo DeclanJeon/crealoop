@@ -5,8 +5,11 @@ import { acquireStateLock } from '../core/lock.js';
 import { appendJsonl, readJsonl, readYamlFile } from '../core/state.js';
 import { getPlatformDefaults } from '../providers/registry.js';
 import { runGAnti, runGDemand, runGHook } from '../qa/gates.js';
+import { runSemanticDraftGates } from '../qa/semantic-gates.js';
 import type {
   AntiPatternEntry,
+  DecisionAdapter,
+  DecisionThresholds,
   Locale,
   PlatformId,
   PlaybookRule,
@@ -30,11 +33,15 @@ export interface DraftOptions {
   confidence?: 'low' | 'medium' | 'high' | string;
   title?: string;
   thumbnail_text?: string;
+  thumbnailPath?: string;
   opening_3s?: string;
   duration_sec?: number;
   golden_window_hours?: number;
   memoryRoot?: string;
   locale?: Locale;
+  decisionAdapter?: DecisionAdapter;
+  decisionThresholds?: DecisionThresholds;
+  strictJudge?: boolean;
 }
 
 /** Memory preloaded during Stage 0 before draft creation. */
@@ -129,7 +136,34 @@ export async function runDraft(opts: DraftOptions): Promise<DraftResult> {
       mode
     );
 
-    const qaResults = [gDemand, gAnti, gHook];
+    const deterministicResults = [gDemand, gAnti, gHook];
+    const qaResults = await runSemanticDraftGates(
+      {
+        lane: opts.lane,
+        platform: opts.platform,
+        mode,
+        hook_text: opts.hook_text,
+        hypothesis: opts.hypothesis,
+        p10: opts.p10,
+        p50: opts.p50,
+        p90: opts.p90,
+        kill_condition: opts.kill_condition,
+        title: opts.title,
+        thumbnail_text: opts.thumbnail_text,
+        opening_3s: opts.opening_3s,
+        thumbnailPath: opts.thumbnailPath
+      },
+      antiPatterns,
+      deterministicResults,
+      opts.decisionAdapter,
+      {
+        thresholds: opts.decisionThresholds,
+        strict: opts.strictJudge,
+        stateDir: opts.stateDir,
+        lane: opts.lane,
+        thumbnailPath: opts.thumbnailPath
+      }
+    );
     const failing = qaResults.find((res) => res.status === 'FAIL');
     if (failing) {
       return {

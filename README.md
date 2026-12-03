@@ -185,6 +185,49 @@ Extensible slots work out of the box with CSV/manual ingestion and mark snapshot
 
 ---
 
+## Jev 2-Stage Semantic QA & Pi Integration (`~typesafe/jev-latest`)
+
+### English
+
+`crealoop` optionally pairs Stage 1 deterministic gates (`G-DEMAND`, `G-ANTI`, `G-HOOK`) with Stage 2 calibrated semantic classification via OpenRouter's Jev (`~typesafe/jev-latest` over `POST /systemone`):
+
+- **2-Stage Short-Circuit**: If Stage 1 deterministic QA already returns `FAIL` (or `decision.mode` is `"none"`), Stage 2 makes **0 API calls**.
+- **Single-Call Batched Draft Judge**: Evaluates all locked anti-patterns (`ap_<index>`), multimodal `hook_aligned` (attaching `--thumbnail <path>` PNG/JPEG/WebP via `state-image-urls`), and `demand_grounded` in one batched request using 3-band thresholds (`antiFail=0.75`, `antiWarn=0.45`, `hookPass=0.70`, `demandPass=0.70`).
+- **Graceful Degradation vs `--strict-judge`**: Falls back to Stage 1 deterministic results + `WARN` if Jev is unavailable or errors, unless `--strict-judge` (or `decision.strict: true`) is enabled.
+- **Stage 2 Review Cross-Check & Calibration**: `crealoop review` cross-checks `bottleneck` and `E2`/`E3` `rule_updates`, downgrading unsupported claims (`p < 0.45`) to `E1` before lesson promotion and logging probabilities to `calibration/decisions.jsonl`.
+- **Two Auth Modes (`openrouter` | `pi`)**: Configure `decision` in `config.json` with `mode: "openrouter"` (`OPENROUTER_API_KEY` / `credentials.json`) or `mode: "pi"` (resolves `pi auth print-api-key --provider openrouter` in memory with `shell: false`, never persisted to disk).
+- **Reusable Pi Extension**: Copy or load [`integrations/pi/jev-verifier.ts`](./integrations/pi/jev-verifier.ts) inside Pi to expose the `jev_verify` tool and `/jev-check <claim>` slash command with automatic model fallback (`~typesafe/jev-latest` -> `typesafe/jev-1.14` -> `typesafe/jev-1.13` -> `opencode/jev-1.13-free`).
+
+```json
+"decision": {
+  "mode": "pi",
+  "model": "~typesafe/jev-latest",
+  "strict": false
+}
+```
+
+```bash
+crealoop draft --workspace . --lane yt-en \
+  --hook "Benchmarking 4 local models" --title "4 Local Models Benchmarked" \
+  --opening "We ran 4 local models on the same prompt" \
+  --hypothesis "Builders engage with reproducible latency charts" \
+  --p10 200 --p50 600 --p90 1500 --kill "views < 150" \
+  --thumbnail ./thumb.png
+```
+
+### 한국어 (Korean)
+
+`crealoop`는 1단계 결정론적 QA 게이트(`G-DEMAND`, `G-ANTI`, `G-HOOK`) 통과 후 OpenRouter Jev(`~typesafe/jev-latest`, `POST /systemone`) 기반의 2단계 의미론적 판별 레이어를 선택적으로 연동할 수 있습니다:
+
+- **2단계 단락(Short-Circuit)**: 1단계 결정론적 게이트에서 이미 `FAIL`이 발생하거나 `decision.mode`가 `"none"`이면 API를 **0회** 호출합니다.
+- **단일 배치 초안 판정**: 잠긴 안티패턴(`ap_<index>`), `--thumbnail <path>` 이미지(PNG/JPEG/WebP, `state-image-urls`)를 포함한 `hook_aligned`, `demand_grounded`를 1회 요청으로 묶어 3구간 임계값(`PASS` / `WARN` / `FAIL`)으로 평가합니다.
+- **안전한 폴백 및 `--strict-judge`**: 판별 모델이 일시적으로 불가하거나 오류가 나면 기본적으로 1단계 결과 + `WARN`으로 폴백하며, `--strict-judge`(또는 `decision.strict: true`) 지정 시에만 차단(`FAIL`)합니다.
+- **회고 교차 검증 및 캘리브레이션 기록**: `crealoop review`에서 LLM 회고 결과의 `bottleneck`과 `E2`/`E3` 규칙 제안을 교차 검증해 근거가 부족한 규칙(`p < 0.45`)은 메모리 승격 전 `E1`으로 자동 하향 조정하고 `calibration/decisions.jsonl`에 확률을 누적 기록합니다.
+- **인증 모드 (`openrouter` | `pi`)**: `OPENROUTER_API_KEY`/`credentials.json`을 직접 쓰거나 `mode: "pi"`로 `pi auth print-api-key --provider openrouter`(`shell: false`, 디스크 미저장 메모리 캐시)를 재사용합니다.
+- **재사용 가능한 Pi 확장**: [`integrations/pi/jev-verifier.ts`](./integrations/pi/jev-verifier.ts)를 Pi에 연결하면 `jev_verify` 도구와 `/jev-check <claim>` 슬래시 명령(`~typesafe/jev-latest` → `typesafe/jev-1.14` → `typesafe/jev-1.13` → `opencode/jev-1.13-free` 순차 폴백)을 바로 사용할 수 있습니다.
+
+---
+
 ## OS Automation (`crealoop schedule`)
 
 ```bash

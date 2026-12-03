@@ -45,6 +45,28 @@ export interface ProfileLlmConfig {
   base_url?: string;
 }
 
+/** Decision classifier execution mode for 2-stage semantic QA and review cross-check. */
+export type DecisionMode = 'none' | 'openrouter' | 'pi';
+
+/** Probability thresholds for 3-band semantic QA gates (PASS / WARN / FAIL). */
+export interface DecisionThresholds {
+  antiFail?: number;
+  antiWarn?: number;
+  hookPass?: number;
+  hookWarn?: number;
+  demandPass?: number;
+  demandWarn?: number;
+}
+
+/** Decision classifier configuration within a crealoop profile. */
+export interface ProfileDecisionConfig {
+  mode: DecisionMode;
+  model?: string;
+  base_url?: string;
+  thresholds?: DecisionThresholds;
+  strict?: boolean;
+}
+
 /** Per-profile configuration stored in config.json. */
 export interface ProfileConfig {
   lanes: Record<string, LaneConfig>;
@@ -55,6 +77,7 @@ export interface ProfileConfig {
   max_reviews_per_run?: number;
   review_mode?: 'queue-only' | 'auto';
   llm: ProfileLlmConfig;
+  decision?: ProfileDecisionConfig;
 }
 
 /** Root crealoop configuration file (config.json). */
@@ -71,6 +94,10 @@ export interface CrealoopCredentials {
     anthropic_api_key?: string;
     gemini_api_key?: string;
     openai_compatible_api_key?: string;
+    [key: string]: string | undefined;
+  };
+  decision?: {
+    openrouter_api_key?: string;
     [key: string]: string | undefined;
   };
   youtube?: {
@@ -336,4 +363,94 @@ export interface LlmAdapter {
   kind: 'cli' | 'api';
   isAvailable(ctx: LlmContext): Promise<boolean>;
   complete(prompt: string, ctx: LlmContext): Promise<string>;
+}
+
+/** Boolean classification question mapped to System One wire type `noul`. */
+export interface BoolQuestion {
+  type: 'bool';
+  instructions: string;
+  criteria: {
+    true: string;
+    false: string;
+  };
+}
+
+/** Multi-way categorical classification question. */
+export interface ChoiceQuestion {
+  type: 'choice';
+  instructions: string;
+  criteria: Record<string, string>;
+}
+
+/** Structured decision question accepted by a DecisionAdapter. */
+export type DecisionQuestion = BoolQuestion | ChoiceQuestion;
+
+/** Calibrated probability answer for a `BoolQuestion`. */
+export interface BoolDecisionAnswer {
+  type: 'bool';
+  probability: number;
+}
+
+/** Calibrated probability distribution answer for a `ChoiceQuestion`. */
+export interface ChoiceDecisionAnswer {
+  type: 'choice';
+  choice: string;
+  probabilities: Record<string, number>;
+  confidence: number;
+}
+
+/** Answer returned by a DecisionAdapter for a single question. */
+export type DecisionAnswer = BoolDecisionAnswer | ChoiceDecisionAnswer;
+
+/** Base64 image input attached to a decision classification request. */
+export interface DecisionImageInput {
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | string;
+  data: string;
+}
+
+/** Structured classification output returned by `DecisionAdapter.classify()`. */
+export interface DecisionClassifyResult {
+  model: string;
+  provider?: string;
+  responseId?: string;
+  answers: Record<string, DecisionAnswer>;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+    cost?: number;
+  };
+}
+
+/** Structured state, questions, and optional images passed to `DecisionAdapter.classify()`. */
+export interface DecisionContext {
+  state: Record<string, unknown>;
+  questions: Record<string, DecisionQuestion>;
+  images?: DecisionImageInput[];
+}
+
+/** Contract for calibrated classifier adapters (e.g. OpenRouter Jev). */
+export interface DecisionAdapter {
+  readonly id: string;
+  readonly mode: DecisionMode;
+  readonly model: string;
+  isAvailable(): Promise<boolean>;
+  classify(context: DecisionContext, opts?: { signal?: AbortSignal }): Promise<DecisionClassifyResult>;
+}
+
+/** Logged decision calibration event persisted to `calibration/decisions.jsonl`. */
+export interface DecisionCalibrationRecord {
+  at: string;
+  stage: 'draft' | 'review' | string;
+  lane?: string;
+  model: string;
+  question_id: string;
+  question_type: 'bool' | 'choice';
+  probability?: number;
+  choice?: string;
+  probabilities?: Record<string, number>;
+  confidence?: number;
+  status?: 'PASS' | 'WARN' | 'FAIL' | string;
+  target_id?: string;
+  cost?: number;
 }

@@ -28,6 +28,7 @@ export const ko: Record<I18nKey, string> = {
   'draft.passed': '초안 {id}이(가) 레인 {lane}에 등록되었습니다.',
   'draft.blocked': 'QA 게이트({gate})에 의해 차단되었습니다: {reasons}',
   'draft.warn': 'QA 경고 ({gate}): {reasons}',
+  'draft.semantic_warn': '의미 기반 QA 경고 ({gate}): {reasons}',
 
   // Collect
   'collect.title': 'Stage 1: 지표 수집 및 초안 바인딩',
@@ -41,6 +42,8 @@ export const ko: Record<I18nKey, string> = {
   'review.done': '회고 항목 {processed}건을 정상 처리했습니다.',
   'review.rolled_back': '회고 검증에 실패하여 이전 상태 스냅샷으로 롤백했습니다.',
   'review.exported_prompt': '마스킹된 회고 프롬프트를 {path}에 저장했습니다.',
+  'review.decision_warning': 'Jev 교차 검증 경고: {warning}',
+  'review.decision_downgraded': 'Jev 교차 검증에서 근거 부족 규칙 {count}건을 E1으로 하향 조정했습니다: {rules}',
 
   // Memory
   'memory.title': 'Stage 3: 세컨드브레인 마크다운 미러링',
@@ -50,6 +53,9 @@ export const ko: Record<I18nKey, string> = {
   'doctor.title': 'crealoop Doctor 상태 진단',
   'doctor.ok': '{count}개 점검을 모두 통과했습니다.',
   'doctor.issues': '{passed}개 통과, {failed}개 항목에 조치가 필요합니다.',
+  'doctor.decision_ready': '판별 모델 준비 완료 (mode={mode}, model={model}, available={available}).',
+  'doctor.decision_disabled': '판별 모델 비활성화됨 (mode=none, model=none, available=false).',
+  'doctor.decision_unavailable': '판별 모델을 사용할 수 없습니다 (mode={mode}, model={model}, available={available}).',
 
   // Auth / Provider / Schedule
   'auth.title': 'BYOC 계정 인증',

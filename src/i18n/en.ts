@@ -26,6 +26,7 @@ export const en = {
   'draft.passed': 'Draft {id} registered in lane {lane}.',
   'draft.blocked': 'Draft blocked by QA gate ({gate}): {reasons}',
   'draft.warn': 'QA warning ({gate}): {reasons}',
+  'draft.semantic_warn': 'Semantic QA warning ({gate}): {reasons}',
 
   // Collect
   'collect.title': 'Stage 1: Metric collection & draft binding',
@@ -39,6 +40,8 @@ export const en = {
   'review.done': 'Processed {processed} review items cleanly.',
   'review.rolled_back': 'Review failed validation; rolled back state snapshot cleanly.',
   'review.exported_prompt': 'Redacted review prompt written to {path}.',
+  'review.decision_warning': 'Jev cross-check warning: {warning}',
+  'review.decision_downgraded': 'Jev cross-check downgraded {count} unsupported rule(s) to E1: {rules}',
 
   // Memory
   'memory.title': 'Stage 3: Second Brain Markdown mirror',
@@ -48,6 +51,9 @@ export const en = {
   'doctor.title': 'crealoop Doctor Diagnostics',
   'doctor.ok': 'All {count} checks passed.',
   'doctor.issues': '{passed} passed, {failed} checks require attention.',
+  'doctor.decision_ready': 'Decision judge ready (mode={mode}, model={model}, available={available}).',
+  'doctor.decision_disabled': 'Decision judge disabled (mode=none, model=none, available=false).',
+  'doctor.decision_unavailable': 'Decision judge unavailable (mode={mode}, model={model}, available={available}).',
 
   // Auth / Provider / Schedule
   'auth.title': 'BYOC Authentication',

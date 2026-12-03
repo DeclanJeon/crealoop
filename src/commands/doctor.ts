@@ -9,10 +9,12 @@ import {
 import { isPaused } from '../core/lock.js';
 import { resolveCrealoopPaths } from '../core/paths.js';
 import { stateCheck } from '../core/state.js';
+import { createDecisionAdapter } from '../decision/openrouter-jev.js';
 import { createLlmAdapter } from '../llm/adapters.js';
 import type {
   CrealoopConfig,
   CrealoopCredentials,
+  DecisionAdapter,
   LlmAdapter,
   LlmContext,
   Locale
@@ -38,6 +40,7 @@ export interface DoctorOptions {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   llmAdapter?: LlmAdapter;
+  decisionAdapter?: DecisionAdapter;
 }
 
 /** Structured diagnostic report returned by `runDoctor()`. */
@@ -158,7 +161,10 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorResult>
   } else {
     try {
       creds = loadCredentials(credentialsPath);
-      const maskedKeys = Object.entries(creds.llm ?? {})
+      const maskedKeys = [
+        ...Object.entries(creds.llm ?? {}),
+        ...Object.entries(creds.decision ?? {}).map(([k, v]) => [`decision.${k}`, v] as const)
+      ]
         .filter(([, v]) => typeof v === 'string' && v.length > 0)
         .map(([k, v]) => `${k}=${maskSecret(resolveSecretValue(v!, env) || v!)}`);
       checks.push({
@@ -231,6 +237,29 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorResult>
         detail: available
           ? `LLM adapter "${adapter.id}" (${adapter.kind}) is ready`
           : `Configured LLM adapter "${adapter.id}" (${adapter.kind}) is not available`
+      });
+    }
+  }
+
+  // 6. Decision classifier check (Jev)
+  if (loadedConfig || opts.decisionAdapter) {
+    const profile = loadedConfig ? getActiveProfile(loadedConfig, opts.profileName) : undefined;
+    const decisionAdapter =
+      opts.decisionAdapter ??
+      createDecisionAdapter(loadedConfig ?? undefined, creds, { profileName: opts.profileName, env });
+    if (decisionAdapter.mode === 'none') {
+      checks.push({
+        name: 'decision',
+        status: 'pass',
+        detail: `mode=${decisionAdapter.mode}, model=${decisionAdapter.model}, available=false (deterministic gates only)`
+      });
+    } else {
+      const available = await decisionAdapter.isAvailable();
+      const strict = Boolean(profile?.decision?.strict);
+      checks.push({
+        name: 'decision',
+        status: available ? 'pass' : strict ? 'fail' : 'warn',
+        detail: `mode=${decisionAdapter.mode}, model=${decisionAdapter.model}, available=${available}`
       });
     }
   }
