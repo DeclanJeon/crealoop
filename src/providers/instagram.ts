@@ -10,6 +10,7 @@ import type {
 } from '../types.js';
 import { getPlatformDefaults } from './manual-csv.js';
 import {
+  DEFAULT_CAPTURE_SETTLE_MS,
   asRecord,
   buildNormalizedSnapshot,
   captureBrowserPage,
@@ -290,7 +291,7 @@ export class InstagramProvider implements ProviderAdapter {
 
   constructor(opts: Tier1ProviderOptions = {}) {
     this.fetchFn = opts.fetchImpl ?? globalThis.fetch;
-    this.settleMs = opts.settleMs ?? 120;
+    this.settleMs = opts.settleMs ?? DEFAULT_CAPTURE_SETTLE_MS;
     this.now = opts.now ?? (() => new Date().toISOString());
   }
 

@@ -10,7 +10,7 @@ import type { BrowserDriver, createBrowserDriver } from './browser/driver.js';
 import { runDemo } from './commands/demo.js';
 import { runDoctor } from './commands/doctor.js';
 import { runDraft } from './commands/draft.js';
-import { runInit } from './commands/init.js';
+import { parseDecisionMode, parsePlatformsCsv, runInit } from './commands/init.js';
 import { runMemory } from './commands/memory.js';
 import { runProvider } from './commands/provider.js';
 import { runReview } from './commands/review.js';
@@ -51,8 +51,14 @@ function printHelp(locale: Locale): void {
     '  memory     Stage 3: Sync or show Second Brain Markdown mirror (sync | show)',
     '  provider   Manage extensible provider slots (list | add | test)',
     '  schedule   Manage OS automation (install | status | remove | watch)',
-    '  doctor     Inspect config, 0600 credentials, stateCheck, pause flag, LLM & Jev health',
+    '  doctor     Inspect config, 0600 credentials, stateCheck, pause flag, LLM, Jev, CDP & scheduler health',
     '  demo       Run isolated 10-second closed-loop sandbox without auth',
+    '',
+    'Init options:',
+    '  --platforms <csv>           Configure default lanes for 1+ platforms (e.g. youtube,x,threads)',
+    '  --decision <none|openrouter|pi>  Configure Stage 2 Jev semantic QA mode',
+    '  --import-state <dir>        Import and validate an existing legacy state directory',
+    '  --non-interactive           Skip interactive setup wizard',
     '',
     'Draft options:',
     '  --thumbnail <path>  Attach PNG/JPEG/WebP thumbnail for semantic G-HOOK check (or text fallback)',
@@ -369,6 +375,18 @@ export async function runInteractiveMenu(opts: {
       decisionThresholds: ctx.profile.decision?.thresholds,
       strictJudge: ctx.profile.decision?.strict
     });
+    const lockedAntiCount = draftRes.preloaded.antiPatterns.filter(
+      (item) => item.status === 'locked'
+    ).length;
+    ui.note(
+      t(ctx.locale, 'draft.preloaded', {
+        lane,
+        rules: draftRes.preloaded.rules.length,
+        lockedAnti: lockedAntiCount,
+        predictions: draftRes.preloaded.recentPredictions.length,
+        lessons: draftRes.preloaded.lessonFiles.length
+      })
+    );
     if (!draftRes.ok) {
       const reasons = draftRes.qaResults
         .filter((q) => q.status === 'FAIL')
@@ -463,6 +481,8 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
       lang: { type: 'string' },
       'import-state': { type: 'string' },
       'non-interactive': { type: 'boolean' },
+      platforms: { type: 'string' },
+      decision: { type: 'string' },
       lane: { type: 'string' },
       platform: { type: 'string' },
       mode: { type: 'string' },
@@ -536,11 +556,23 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
         workspace: workspaceOpt,
         lang: langOpt,
         profile: profileOpt,
+        platforms:
+          typeof values.platforms === 'string' ? parsePlatformsCsv(values.platforms) : undefined,
+        decisionMode:
+          typeof values.decision === 'string' ? parseDecisionMode(values.decision) : undefined,
         importStatePath:
           typeof values['import-state'] === 'string' ? values['import-state'] : undefined,
         nonInteractive: Boolean(values['non-interactive'])
       });
       process.stdout.write(`${t(res.locale, 'init.complete', { path: res.configPath })}\n`);
+      if (res.lanes.length > 0) {
+        process.stdout.write(`Lanes: ${res.lanes.join(', ')}\n`);
+      }
+      if (res.decision) {
+        process.stdout.write(
+          `Decision QA: ${res.decision.mode}${res.decision.model ? ` (${res.decision.model})` : ''}\n`
+        );
+      }
       if (res.gitignore.updated) {
         process.stdout.write(
           `${t(res.locale, 'init.gitignore_updated', {
@@ -642,6 +674,19 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
         decisionThresholds: ctx.profile.decision?.thresholds,
         strictJudge: Boolean(values['strict-judge']) || Boolean(ctx.profile.decision?.strict)
       });
+
+      const lockedAntiCount = res.preloaded.antiPatterns.filter(
+        (item) => item.status === 'locked'
+      ).length;
+      process.stdout.write(
+        `${t(ctx.locale, 'draft.preloaded', {
+          lane,
+          rules: res.preloaded.rules.length,
+          lockedAnti: lockedAntiCount,
+          predictions: res.preloaded.recentPredictions.length,
+          lessons: res.preloaded.lessonFiles.length
+        })}\n`
+      );
 
       if (!res.ok) {
         const reasons = res.qaResults

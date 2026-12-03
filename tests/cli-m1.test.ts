@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { ProviderRegistry } from '../src/providers/registry.js';
 import { ManualCsvProvider } from '../src/providers/manual-csv.js';
-import { runInit } from '../src/commands/init.js';
+import { runInit, type InitPrompter } from '../src/commands/init.js';
 import { runDraft } from '../src/commands/draft.js';
 import { runCollect } from '../src/commands/collect.js';
 import { runMemory } from '../src/commands/memory.js';
@@ -643,6 +643,311 @@ test('CLI collect and interactive collect wire BrowserDriver into runCollect and
     assert.equal(health.status, 'cdp_offline');
   } finally {
     registerProvider(xProvider);
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('init CLI supports --platforms and --decision flags and interactive wizard configures multi-platform + Jev + CDP auth check', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-init-flags-'));
+  try {
+    const cliJs = path.resolve(process.cwd(), 'dist-test/src/cli.js');
+    const out = execFileSync(
+      process.execPath,
+      [
+        cliJs,
+        'init',
+        '--workspace',
+        ws,
+        '--lang',
+        'en',
+        '--platforms',
+        'youtube,x,threads',
+        '--decision',
+        'pi',
+        '--non-interactive'
+      ],
+      { encoding: 'utf8' }
+    );
+    assert.match(out, /initialized/i);
+
+    const paths = resolveCrealoopPaths({ workspace: ws });
+    const cfg = loadConfig(paths.configPath);
+    const prof = cfg.profiles[cfg.active_profile];
+    assert.deepEqual(Object.keys(prof.lanes).sort(), ['threads-en', 'x-en', 'yt-en']);
+    assert.equal(prof.lanes['yt-en'].platform, 'youtube');
+    assert.equal(prof.lanes['x-en'].platform, 'x');
+    assert.equal(prof.lanes['threads-en'].platform, 'threads');
+    assert.deepEqual(prof.decision, { mode: 'pi', model: '~typesafe/jev-latest' });
+    assert.equal(stateCheck(paths.stateDir, ['yt-en', 'x-en', 'threads-en']).ok, true);
+
+    // Non-interactive openrouter & none decision flags
+    const wsOr = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-init-or-'));
+    const wsNone = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-init-none-'));
+    try {
+      assert.equal(
+        await runCli([
+          'init',
+          '--workspace',
+          wsOr,
+          '--lang',
+          'en',
+          '--platforms',
+          'instagram,tiktok',
+          '--decision',
+          'openrouter',
+          '--non-interactive'
+        ]),
+        0
+      );
+      const orCfg = loadConfig(resolveCrealoopPaths({ workspace: wsOr }).configPath);
+      assert.equal(orCfg.profiles.default.decision?.mode, 'openrouter');
+      assert.ok(orCfg.profiles.default.lanes['ig-en']);
+      assert.ok(orCfg.profiles.default.lanes['tt-en']);
+
+      assert.equal(
+        await runCli([
+          'init',
+          '--workspace',
+          wsNone,
+          '--lang',
+          'ko',
+          '--platforms',
+          'youtube',
+          '--decision',
+          'none',
+          '--non-interactive'
+        ]),
+        0
+      );
+      const noneCfg = loadConfig(resolveCrealoopPaths({ workspace: wsNone }).configPath);
+      assert.deepEqual(noneCfg.profiles.default.decision, { mode: 'none' });
+      assert.ok(noneCfg.profiles.default.lanes['yt-ko']);
+
+      await assert.rejects(
+        () =>
+          runCli([
+            'init',
+            '--workspace',
+            wsNone,
+            '--platforms',
+            'unknown-plat',
+            '--non-interactive'
+          ]),
+        /Unsupported platform/i
+      );
+      await assert.rejects(
+        () =>
+          runCli([
+            'init',
+            '--workspace',
+            wsNone,
+            '--decision',
+            'bogus-mode',
+            '--non-interactive'
+          ]),
+        /Invalid decision mode/i
+      );
+    } finally {
+      fs.rmSync(wsOr, { recursive: true, force: true });
+      fs.rmSync(wsNone, { recursive: true, force: true });
+    }
+
+    // Interactive one-stop wizard: multiselect platforms + auto-detected pi decision + CDP port scan + optional auth check
+    const wsWiz = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-init-wiz-'));
+    try {
+      const notes: string[] = [];
+      const authTargets: string[] = [];
+      let decisionInitial: unknown;
+      let multiselectCalled = false;
+
+      const prompter: InitPrompter = {
+        intro: () => {},
+        note: (msg) => {
+          if (msg) notes.push(msg);
+        },
+        outro: () => {},
+        select: (async (opts: { message: string; initialValue?: unknown }) => {
+          if (/language|언어/i.test(opts.message)) return 'en';
+          if (/llm/i.test(opts.message)) return 'none';
+          if (/jev|semantic|decision/i.test(opts.message)) {
+            decisionInitial = opts.initialValue;
+            return 'pi';
+          }
+          return 'none';
+        }) as InitPrompter['select'],
+        multiselect: (async () => {
+          multiselectCalled = true;
+          return ['youtube', 'threads'];
+        }) as InitPrompter['multiselect'],
+        text: (async (opts: { initialValue?: string }) => opts.initialValue ?? '') as InitPrompter['text'],
+        password: (async () => '') as InitPrompter['password'],
+        confirm: (async () => true) as InitPrompter['confirm'],
+        isCancel: (_v): _v is symbol => false
+      };
+
+      const wizRes = await runInit({
+        workspace: wsWiz,
+        prompter,
+        piKeyResolver: () => 'sk-or-pi-ready',
+        scanCdpPortsFn: async () => [9223],
+        runAuthFn: async (authOpts) => {
+          const target = authOpts?.target ?? '';
+          authTargets.push(target);
+          return {
+            ok: true,
+            mode: 'browser',
+            target,
+            locale: 'en',
+            message: `Authentication verified for ${target}.`
+          };
+        }
+      });
+
+      assert.equal(wizRes.ok, true);
+      assert.equal(multiselectCalled, true);
+      assert.equal(decisionInitial, 'pi');
+      assert.deepEqual(wizRes.lanes.sort(), ['threads-en', 'yt-en']);
+      assert.deepEqual(wizRes.detectedCdpPorts, [9223]);
+      assert.ok(notes.some((n) => n.includes('9223')));
+      assert.deepEqual(authTargets.sort(), ['threads', 'youtube']);
+      assert.equal(wizRes.authChecks?.length, 2);
+    } finally {
+      fs.rmSync(wsWiz, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('runDoctor reports cdp and scheduler diagnostics cleanly without false failures', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-doc-cdp-'));
+  try {
+    await runInit({
+      workspace: ws,
+      platforms: ['x'],
+      nonInteractive: true
+    });
+
+    // 1) Browser lane + open CDP port + installed scheduler -> both pass
+    const passDoc = await runDoctor({
+      workspace: ws,
+      scanCdpPortsFn: async () => [9222, 9223],
+      schedulerStatusFn: (driver) => ({
+        ok: true,
+        driver,
+        installed: true,
+        detail: 'All units enabled'
+      })
+    });
+    assert.equal(passDoc.ok, true);
+    const cdpPass = passDoc.checks.find((c) => c.name === 'cdp');
+    const schedPass = passDoc.checks.find((c) => c.name === 'scheduler');
+    assert.equal(cdpPass?.status, 'pass');
+    assert.match(cdpPass?.detail ?? '', /9222.*9223/);
+    assert.equal(schedPass?.status, 'pass');
+
+    // 2) Browser lane + no CDP port + uninstalled scheduler -> warn only, doctor.ok stays true
+    const warnDoc = await runDoctor({
+      workspace: ws,
+      scanCdpPortsFn: async () => [],
+      schedulerStatusFn: (driver) => ({
+        ok: true,
+        driver,
+        installed: false,
+        detail: 'Not installed'
+      })
+    });
+    assert.equal(warnDoc.ok, true);
+    assert.equal(warnDoc.checks.find((c) => c.name === 'cdp')?.status, 'warn');
+    assert.equal(warnDoc.checks.find((c) => c.name === 'scheduler')?.status, 'warn');
+
+    // 3) API-configured or manual-only lane -> cdp passes even with no open CDP port
+    const paths = resolveCrealoopPaths({ workspace: ws });
+    saveCredentials(paths.credentialsPath, { x: { bearer_token: 'x-api-token' } });
+    const apiDoc = await runDoctor({
+      workspace: ws,
+      scanCdpPortsFn: async () => [],
+      schedulerStatusFn: (driver) => ({
+        ok: true,
+        driver,
+        installed: false,
+        detail: 'Not installed'
+      })
+    });
+    assert.equal(apiDoc.ok, true);
+    assert.equal(apiDoc.checks.find((c) => c.name === 'cdp')?.status, 'pass');
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('draft CLI output prints concise Stage 0 memory preload summary', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-draft-preload-'));
+  try {
+    await runInit({ workspace: ws, lang: 'en', nonInteractive: true });
+    const paths = resolveCrealoopPaths({ workspace: ws });
+    const cfg = loadConfig(paths.configPath);
+    const memoryRoot = cfg.profiles[cfg.active_profile].memory_root;
+
+    writeYamlFile(path.join(paths.stateDir, 'playbook/x-en/rules.yaml'), {
+      rules: [
+        {
+          id: 'rule-1',
+          statement: 'Lead with concrete latency deltas',
+          mechanism: 'Specific benchmarks trigger saves',
+          lane: 'x-en',
+          status: 'verified',
+          evidence_grade: 'E2',
+          last_validated: '2026-12-03'
+        }
+      ]
+    });
+    writeYamlFile(path.join(paths.stateDir, 'playbook/x-en/anti-patterns.yaml'), {
+      anti_patterns: [
+        {
+          id: 'ap-1',
+          statement: 'Avoid vague hype claims',
+          status: 'locked',
+          count: 3,
+          last_validated: '2026-12-03',
+          keywords: ['100x overnight']
+        }
+      ]
+    });
+    const lessonsDir = path.join(memoryRoot, '03_Resources', 'lessons');
+    fs.mkdirSync(lessonsDir, { recursive: true });
+    fs.writeFileSync(path.join(lessonsDir, '2026-12-03-benchmarks.md'), '# Lesson\n', 'utf8');
+
+    const cliJs = path.resolve(process.cwd(), 'dist-test/src/cli.js');
+    const draftOut = execFileSync(
+      process.execPath,
+      [
+        cliJs,
+        'draft',
+        '--workspace',
+        ws,
+        '--lane',
+        'x-en',
+        '--hook',
+        'Measured 42ms cold start improvement',
+        '--hypothesis',
+        'Concrete numbers drive builder engagement',
+        '--p10',
+        '15',
+        '--p50',
+        '35',
+        '--p90',
+        '80',
+        '--kill',
+        'impressions < 300'
+      ],
+      { encoding: 'utf8' }
+    );
+    assert.match(draftOut, /rules=1/i);
+    assert.match(draftOut, /locked anti-patterns=1/i);
+    assert.match(draftOut, /recent predictions=0/i);
+    assert.match(draftOut, /lessons=1/i);
+  } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }
 });

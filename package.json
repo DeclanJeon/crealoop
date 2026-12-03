@@ -36,7 +36,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node -e \"import('node:fs').then(f=>f.chmodSync('dist/cli.js',0o755))\"",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js"
   },

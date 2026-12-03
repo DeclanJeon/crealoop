@@ -15,7 +15,11 @@ import {
 } from '../src/providers/instagram.js';
 import { XProvider, parseXAnalyticsPayload } from '../src/providers/x.js';
 import { ThreadsProvider, dedupeThreadsDomPosts } from '../src/providers/threads.js';
-import { detectAuthExpired } from '../src/providers/network-dom-helpers.js';
+import {
+  DEFAULT_CAPTURE_SETTLE_MS,
+  captureBrowserPage,
+  detectAuthExpired
+} from '../src/providers/network-dom-helpers.js';
 import { getProvider, listProviders } from '../src/providers/registry.js';
 import { CdpDriver, type BrowserPage, type JsonResponseHandler } from '../src/browser/driver.js';
 import { initStateDir } from '../src/core/state.js';
@@ -1309,4 +1313,467 @@ test('multi-lane runCollect preserves affected_platforms and non-ok status when 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('captureBrowserPage defaults settleMs to 2500 and waits on shouldStopWaiting / quietMs', async () => {
+  assert.equal(DEFAULT_CAPTURE_SETTLE_MS, 2500);
+
+  const timers: NodeJS.Timeout[] = [];
+  const createDelayedDriver = (delayed: Array<{ delayMs: number; url: string; data: unknown }>) =>
+    new CdpDriver({
+      openPage: async (initialUrl: string) => {
+        let currentUrl = initialUrl;
+        const listeners: Array<{ pattern: string | RegExp; handler: JsonResponseHandler }> = [];
+        return {
+          goto: async () => {
+            for (const entry of delayed) {
+              const t = setTimeout(() => {
+                for (const l of listeners) {
+                  const ok =
+                    typeof l.pattern === 'string'
+                      ? entry.url.includes(l.pattern)
+                      : l.pattern.test(entry.url);
+                  if (ok) {
+                    void l.handler({ url: entry.url, status: 200, data: entry.data });
+                  }
+                }
+              }, entry.delayMs);
+              timers.push(t);
+            }
+          },
+          evaluate: async <T = unknown>() => null as T,
+          url: async () => currentUrl,
+          title: async () => 'Post analytics / X',
+          bodyText: async () => '',
+          onJsonResponse: (pattern, handler) => {
+            const item = { pattern, handler };
+            listeners.push(item);
+            return () => {
+              const idx = listeners.indexOf(item);
+              if (idx >= 0) listeners.splice(idx, 1);
+            };
+          },
+          close: async () => {}
+        } as BrowserPage;
+      }
+    });
+
+  try {
+    // 1) Does not exit on DataSaverMode; stops promptly once contentPageQuery arrives
+    const driverStop = createDelayedDriver([
+      { delayMs: 0, url: 'https://x.com/i/api/graphql/abc/DataSaverMode', data: { data: {} } },
+      { delayMs: 45, url: 'https://x.com/i/api/graphql/def/contentPageQuery', data: { data: { ok: true } } }
+    ]);
+    const capStop = await captureBrowserPage(driverStop, 'https://x.com/i/account_analytics/content', {
+      urlPattern: /graphql/i,
+      settleMs: 1200,
+      quietMs: 250,
+      shouldStopWaiting: (events) => events.some((ev) => /contentPageQuery/i.test(ev.url)),
+      evaluateDom: async () => null
+    });
+    assert.equal(capStop.kind, 'ok');
+    assert.equal(capStop.jsonEvents.length, 2);
+
+    // 2) Exits after quietMs silence following an auxiliary event without waiting full settleMs
+    const driverQuiet = createDelayedDriver([
+      { delayMs: 5, url: 'https://x.com/i/api/graphql/abc/DataSaverMode', data: { data: {} } }
+    ]);
+    const tStart = Date.now();
+    const capQuiet = await captureBrowserPage(driverQuiet, 'https://x.com/i/account_analytics/content', {
+      urlPattern: /graphql/i,
+      settleMs: 1500,
+      quietMs: 80,
+      shouldStopWaiting: (events) => events.some((ev) => /contentPageQuery/i.test(ev.url)),
+      evaluateDom: async () => null
+    });
+    const elapsed = Date.now() - tStart;
+    assert.equal(capQuiet.kind, 'ok');
+    assert.equal(capQuiet.jsonEvents.length, 1);
+    assert.ok(elapsed >= 60 && elapsed < 700, `Expected quietMs exit around ~80ms, got ${elapsed}ms`);
+  } finally {
+    for (const t of timers) clearTimeout(t);
+  }
+});
+
+test('YouTubeProvider parses live get_creator_videos publicMetrics, watchUrl, channelId, and string lengthSeconds', async () => {
+  const parsed = parseYouTubeStudioPayload(
+    {
+      videoId: 'yt-live-1',
+      channelId: 'UC_LIVE_CHANNEL',
+      title: 'Live Studio Short',
+      watchUrl: 'https://www.youtube.com/watch?v=yt-live-1',
+      lengthSeconds: '48',
+      timePublishedSec: '1733184000',
+      publicMetrics: {
+        externalViewCount: '14500',
+        likeCount: '412',
+        commentCount: '29'
+      }
+    },
+    'yt-en'
+  );
+  assert.equal(parsed.id, 'yt-live-1');
+  assert.equal(parsed.url, 'https://www.youtube.com/watch?v=yt-live-1');
+  assert.equal(parsed.format, 'shorts');
+  assert.equal(parsed.snapshot.views, 14500);
+  assert.equal(parsed.snapshot.kpi.value, 14500);
+  assert.equal(parsed.snapshot.likes, 412);
+  assert.equal(parsed.snapshot.replies, 29);
+
+  const { driver } = createMockDriver({
+    url: 'https://studio.youtube.com/channel/UC_LIVE_CHANNEL/videos/upload',
+    title: 'Channel content - YouTube Studio',
+    jsonResponses: [
+      {
+        url: 'https://studio.youtube.com/youtubei/v1/creator/get_creator_videos',
+        data: {
+          videos: [
+            {
+              videoId: 'yt-live-2',
+              channelId: 'UC_LIVE_CHANNEL',
+              title: 'Longform Breakdown',
+              watchUrl: '/watch?v=yt-live-2',
+              lengthSeconds: '420',
+              publicMetrics: {
+                externalViewCount: '8920',
+                likeCount: '305',
+                commentCount: '41'
+              }
+            }
+          ]
+        }
+      }
+    ]
+  });
+
+  const yt = new YouTubeProvider({ settleMs: 0 });
+  const res = await yt.collectOwnPosts({
+    lane: 'yt-en',
+    laneConfig: { platform: 'youtube', channel_id: 'UC_LIVE_CHANNEL' },
+    credentials: {},
+    driver
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.posts.length, 1);
+  assert.equal(res.posts[0].format, 'video');
+  assert.equal(res.posts[0].url, 'https://www.youtube.com/watch?v=yt-live-2');
+  assert.equal(res.posts[0].snapshot.views, 8920);
+  assert.equal(res.posts[0].snapshot.likes, 305);
+  assert.equal(res.posts[0].snapshot.replies, 41);
+});
+
+test('XProvider parses contentPageQuery viewer_v2.user_results.result.tweets_results, skips tombstones/cursors, and waits past DataSaverMode', async () => {
+  const timers: NodeJS.Timeout[] = [];
+  const asyncDriver = new CdpDriver({
+    openPage: async (initialUrl: string) => {
+      let currentUrl = initialUrl;
+      const listeners: Array<{ pattern: string | RegExp; handler: JsonResponseHandler }> = [];
+      return {
+        goto: async () => {
+          const emit = (url: string, data: unknown) => {
+            for (const l of listeners) {
+              const ok = typeof l.pattern === 'string' ? url.includes(l.pattern) : l.pattern.test(url);
+              if (ok) void l.handler({ url, status: 200, data });
+            }
+          };
+          emit('https://x.com/i/api/graphql/hash1/DataSaverMode', { data: { viewer: {} } });
+          const timer = setTimeout(() => {
+            emit('https://x.com/i/api/graphql/hash2/contentPageQuery', {
+              data: {
+                viewer_v2: {
+                  user_results: {
+                    result: {
+                      tweets_results: {
+                        items: [
+                          { cursorType: 'Top', value: 'cursor-1' },
+                          { result: { __typename: 'TweetTombstone', tombstone: { text: 'deleted' } } },
+                          {
+                            result: {
+                              rest_id: 'cpq-101',
+                              views: { count: '6400' },
+                              legacy: {
+                                full_text: 'Live contentPageQuery post',
+                                favorite_count: 145,
+                                reply_count: 19,
+                                retweet_count: 11,
+                                bookmark_count: 23,
+                                created_at: '2026-12-03T01:00:00Z'
+                              }
+                            }
+                          },
+                          {
+                            edges: [
+                              {
+                                node: {
+                                  result: {
+                                    __typename: 'TweetWithVisibilityResults',
+                                    tweet: {
+                                      rest_id: 'cpq-102',
+                                      views: { count: '920' },
+                                      legacy: {
+                                        full_text: 'Nested edge tweet',
+                                        favorite_count: 28,
+                                        reply_count: 3,
+                                        retweet_count: 2
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            });
+          }, 35);
+          timers.push(timer);
+        },
+        evaluate: async <T = unknown>() => null as T,
+        url: async () => currentUrl,
+        title: async () => 'Post analytics / X',
+        bodyText: async () => '',
+        onJsonResponse: (pattern, handler) => {
+          const item = { pattern, handler };
+          listeners.push(item);
+          return () => {
+            const idx = listeners.indexOf(item);
+            if (idx >= 0) listeners.splice(idx, 1);
+          };
+        },
+        close: async () => {}
+      } as BrowserPage;
+    }
+  });
+
+  try {
+    const xp = new XProvider({ settleMs: 600 });
+    const res = await xp.collectOwnPosts({
+      lane: 'x-en',
+      laneConfig: { platform: 'x', handle: 'sample' },
+      credentials: {},
+      driver: asyncDriver
+    });
+    assert.equal(res.status, 'ok');
+    assert.equal(res.posts.length, 2);
+    assert.equal(res.posts[0].id, 'cpq-101');
+    assert.equal(res.posts[0].snapshot.impressions, 6400);
+    assert.equal(res.posts[0].snapshot.likes, 145);
+    assert.equal(res.posts[0].snapshot.saves, 23);
+    assert.equal(res.posts[1].id, 'cpq-102');
+    assert.equal(res.posts[1].snapshot.impressions, 920);
+
+    // Direct non-empty malformed array must still fail as parser_error
+    const { driver: badDirectDriver } = createMockDriver({
+      url: 'https://x.com/i/account_analytics/content',
+      title: 'Post analytics / X',
+      jsonResponses: [
+        {
+          url: 'https://x.com/i/api/graphql/UserTweets',
+          data: { tweets: [{ text: 'missing id' }] }
+        }
+      ],
+      evaluateResult: null
+    });
+    const xpZero = new XProvider({ settleMs: 0 });
+    const badRes = await xpZero.collectOwnPosts({
+      lane: 'x-en',
+      laneConfig: { platform: 'x' },
+      credentials: {},
+      driver: badDirectDriver
+    });
+    assert.equal(badRes.status, 'parser_error');
+  } finally {
+    for (const t of timers) clearTimeout(t);
+  }
+});
+
+test('ThreadsProvider isolates multi-post [data-pressable-container] rows and parses xdtTextAppViewer/xth_insights GraphQL', async () => {
+  interface MiniEl {
+    attrs: Record<string, string>;
+    text: string;
+    tagName: string;
+    parentElement: MiniEl | null;
+    children: MiniEl[];
+    getAttribute(name: string): string | null;
+    matches(selector: string): boolean;
+    closest(selector: string): MiniEl | null;
+    querySelectorAll(selector: string): MiniEl[];
+    querySelector(selector: string): MiniEl | null;
+    get textContent(): string;
+  }
+
+  const mk = (tag: string, attrs: Record<string, string>, text = '', children: MiniEl[] = []): MiniEl => {
+    const el: MiniEl = {
+      attrs: { ...attrs, _tag: tag.toLowerCase() },
+      text,
+      tagName: tag.toUpperCase(),
+      parentElement: null,
+      children,
+      getAttribute(name: string) {
+        return name in this.attrs ? this.attrs[name] : null;
+      },
+      matches(selector: string) {
+        return selector
+          .split(',')
+          .map((s) => s.trim())
+          .some((part) => {
+            if (part === this.attrs._tag) return true;
+            const attrExact = part.match(/^\[([^=\]]+)="([^"]+)"\]$/);
+            if (attrExact) return this.attrs[attrExact[1]] === attrExact[2];
+            const attrSub = part.match(/^\[([^\]*]+)\*="([^"]+)"\]$/);
+            if (attrSub) return (this.attrs[attrSub[1]] || '').includes(attrSub[2]);
+            const attrPres = part.match(/^\[([^\]=*]+)\]$/);
+            if (attrPres) return attrPres[1] in this.attrs;
+            const tagAttr = part.match(/^([a-z]+)\[([^\]*]+)\*="([^"]+)"\]$/i);
+            if (tagAttr) {
+              return (
+                this.attrs._tag === tagAttr[1].toLowerCase() &&
+                (this.attrs[tagAttr[2]] || '').includes(tagAttr[3])
+              );
+            }
+            return false;
+          });
+      },
+      closest(selector: string) {
+        let cur: MiniEl | null = this;
+        while (cur) {
+          if (cur.matches(selector)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(selector: string) {
+        const out: MiniEl[] = [];
+        const walk = (node: MiniEl) => {
+          for (const child of node.children) {
+            if (child.matches(selector)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(selector: string) {
+        return this.querySelectorAll(selector)[0] ?? null;
+      },
+      get textContent(): string {
+        return [this.text, ...this.children.map((c) => c.textContent)].filter(Boolean).join(' ');
+      }
+    };
+    for (const c of children) c.parentElement = el;
+    return el;
+  };
+
+  // Single [data-pressable-container] wrapping TWO separate post rows
+  const row1 = mk('div', {}, '', [
+    mk('div', {}, '', [
+      mk('a', { href: '/@creator/post/slugOne', 'aria-label': 'First insights post' }, '')
+    ]),
+    mk('div', { role: 'button', 'aria-label': '조회 520 좋아요 18 답글 4' }, '')
+  ]);
+  const row2 = mk('div', {}, '', [
+    mk('div', {}, '', [
+      mk('a', { href: '/@creator/post/slugTwo', 'aria-label': 'Second insights post' }, '')
+    ]),
+    mk('div', { role: 'button', 'aria-label': '조회 1.4K 좋아요 60 답글 11' }, '')
+  ]);
+  const giantPressable = mk('div', { 'data-pressable-container': 'true' }, '', [row1, row2]);
+  const root = mk('main', {}, '', [giantPressable]);
+
+  const thDriver = new CdpDriver({
+    openPage: async () =>
+      ({
+        goto: async () => {},
+        evaluate: async (fnOrExpr: unknown) =>
+          typeof fnOrExpr === 'function' ? (fnOrExpr as () => unknown)() : null,
+        url: async () => 'https://threads.com/insights',
+        title: async () => 'Insights • Threads',
+        bodyText: async () => '',
+        onJsonResponse: () => () => {},
+        close: async () => {}
+      }) as BrowserPage
+  });
+
+  const prevDoc = (globalThis as Record<string, unknown>).document;
+  (globalThis as Record<string, unknown>).document = {
+    body: { innerText: root.textContent },
+    querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+    querySelector: (sel: string) => root.querySelector(sel)
+  };
+  try {
+    const th = new ThreadsProvider({ settleMs: 0 });
+    const domRes = await th.collectOwnPosts({
+      lane: 'threads-kr',
+      laneConfig: { platform: 'threads' },
+      credentials: {},
+      driver: thDriver
+    });
+    assert.equal(domRes.status, 'ok');
+    assert.equal(domRes.posts.length, 2);
+    assert.equal(domRes.posts[0].id, 'slugOne');
+    assert.equal(domRes.posts[0].hook_text, 'First insights post');
+    assert.equal(domRes.posts[0].snapshot.views, 520);
+    assert.equal(domRes.posts[0].snapshot.likes, 18);
+    assert.equal(domRes.posts[0].snapshot.replies, 4);
+    assert.equal(domRes.posts[1].id, 'slugTwo');
+    assert.equal(domRes.posts[1].hook_text, 'Second insights post');
+    assert.equal(domRes.posts[1].snapshot.views, 1400);
+    assert.equal(domRes.posts[1].snapshot.likes, 60);
+    assert.equal(domRes.posts[1].snapshot.replies, 11);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+    else (globalThis as Record<string, unknown>).document = prevDoc;
+  }
+
+  // GraphQL xdtTextAppViewer + xth_insights_* recursion
+  const { driver: gqlThDriver } = createMockDriver({
+    url: 'https://threads.com/insights',
+    title: 'Insights • Threads',
+    jsonResponses: [
+      {
+        url: 'https://threads.com/graphql/query',
+        data: {
+          data: {
+            xdtTextAppViewer: {
+              user: { id: 'viewer-1', username: 'creator' },
+              xth_insights_post_metrics: {
+                edges: [
+                  {
+                    node: {
+                      post: {
+                        pk: 'th-gql-1',
+                        code: 'C_GQL_1',
+                        permalink: 'https://threads.com/@creator/post/C_GQL_1',
+                        caption: { text: 'GraphQL Insights Thread' },
+                        like_count: 55,
+                        view_count: 2300,
+                        text_post_app_info: { direct_reply_count: 14, repost_count: 5 }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    ]
+  });
+
+  const thGql = new ThreadsProvider({ settleMs: 0 });
+  const gqlRes = await thGql.collectOwnPosts({
+    lane: 'threads-en',
+    laneConfig: { platform: 'threads' },
+    credentials: {},
+    driver: gqlThDriver
+  });
+  assert.equal(gqlRes.status, 'ok');
+  assert.equal(gqlRes.posts.length, 1);
+  assert.equal(gqlRes.posts[0].id, 'th-gql-1');
+  assert.equal(gqlRes.posts[0].snapshot.views, 2300);
+  assert.equal(gqlRes.posts[0].snapshot.replies, 14);
 });

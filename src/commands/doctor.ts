@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { scanOpenCdpPorts } from '../browser/driver.js';
 import { getActiveProfile, loadConfig } from '../core/config.js';
 import {
   checkCredentialsPermission,
@@ -11,14 +12,25 @@ import { resolveCrealoopPaths } from '../core/paths.js';
 import { stateCheck } from '../core/state.js';
 import { createDecisionAdapter } from '../decision/openrouter-jev.js';
 import { createLlmAdapter } from '../llm/adapters.js';
+import {
+  detectSchedulerDriver,
+  getScheduleStatus,
+  type OsSchedulerDriver,
+  type SchedulerActionResult,
+  type SchedulerRenderOptions
+} from '../scheduler/index.js';
 import type {
   CrealoopConfig,
   CrealoopCredentials,
   DecisionAdapter,
   LlmAdapter,
   LlmContext,
-  Locale
+  Locale,
+  PlatformId,
+  ProfileConfig
 } from '../types.js';
+
+const BROWSER_CAPABLE_PLATFORMS = new Set<PlatformId>(['youtube', 'instagram', 'x', 'threads']);
 
 /** Individual diagnostic check outcome reported by `runDoctor()`. */
 export interface DoctorCheckItem {
@@ -41,6 +53,11 @@ export interface DoctorOptions {
   platform?: NodeJS.Platform;
   llmAdapter?: LlmAdapter;
   decisionAdapter?: DecisionAdapter;
+  scanCdpPortsFn?: () => Promise<number[]>;
+  schedulerStatusFn?: (
+    driver: OsSchedulerDriver,
+    opts: SchedulerRenderOptions
+  ) => SchedulerActionResult;
 }
 
 /** Structured diagnostic report returned by `runDoctor()`. */
@@ -90,9 +107,45 @@ function checkTokenExpiryWarnings(
   return items;
 }
 
+function hasApiCredentialsForPlatform(
+  platform: PlatformId,
+  creds: CrealoopCredentials,
+  env: NodeJS.ProcessEnv
+): boolean {
+  switch (platform) {
+    case 'youtube':
+      return Boolean(resolveSecretValue(creds.youtube?.access_token ?? '', env));
+    case 'instagram':
+      return Boolean(resolveSecretValue(creds.instagram?.access_token ?? '', env));
+    case 'x':
+      return Boolean(
+        resolveSecretValue(creds.x?.bearer_token ?? '', env) ||
+          resolveSecretValue(creds.x?.oauth_token ?? '', env)
+      );
+    case 'threads':
+      return Boolean(resolveSecretValue(creds.threads?.access_token ?? '', env));
+    default:
+      return false;
+  }
+}
+
+function getBrowserCapableLanes(
+  profile: ProfileConfig,
+  creds: CrealoopCredentials,
+  env: NodeJS.ProcessEnv
+): string[] {
+  return Object.entries(profile.lanes)
+    .filter(([, cfg]) => {
+      if (!cfg || cfg.enabled === false) return false;
+      if (!BROWSER_CAPABLE_PLATFORMS.has(cfg.platform)) return false;
+      return !hasApiCredentialsForPlatform(cfg.platform, creds, env);
+    })
+    .map(([lane]) => lane);
+}
+
 /**
  * Inspect crealoop configuration, `0600` credentials permissions, token expiration,
- * `stateCheck()` integrity, killswitch pause file, and configured LLM availability.
+ * `stateCheck()` integrity, killswitch pause file, LLM, Jev, CDP, and OS scheduler status.
  */
 export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorResult> {
   const env = opts.env ?? process.env;
@@ -263,6 +316,59 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorResult>
       });
     }
   }
+
+  // 7. CDP port check for browser-capable lanes
+  const activeProfile = loadedConfig ? getActiveProfile(loadedConfig, opts.profileName) : undefined;
+  const browserLanes = activeProfile ? getBrowserCapableLanes(activeProfile, creds, env) : [];
+  if (browserLanes.length === 0) {
+    checks.push({
+      name: 'cdp',
+      status: 'pass',
+      detail: 'No browser-only lanes require CDP (API or manual/CSV mode)'
+    });
+  } else {
+    let openPorts: number[] = [];
+    try {
+      openPorts = await (opts.scanCdpPortsFn ?? (() => scanOpenCdpPorts(9222, 9229)))();
+    } catch {
+      openPorts = [];
+    }
+    if (openPorts.length > 0) {
+      checks.push({
+        name: 'cdp',
+        status: 'pass',
+        detail: `Open CDP port(s) on 9222-9229: ${openPorts.join(', ')} (browser lanes: ${browserLanes.join(', ')})`
+      });
+    } else {
+      checks.push({
+        name: 'cdp',
+        status: 'warn',
+        detail: `No open CDP port detected on 9222-9229 for browser lane(s): ${browserLanes.join(', ')}; start Chrome with --remote-debugging-port=9222 or run "crealoop auth"`
+      });
+    }
+  }
+
+  // 8. OS scheduler check (informational warn if not yet installed; never fails doctor.ok)
+  const schedDriver = detectSchedulerDriver(platform);
+  let schedStatus: SchedulerActionResult;
+  try {
+    const statusFn = opts.schedulerStatusFn ?? getScheduleStatus;
+    schedStatus = statusFn(schedDriver, { env });
+  } catch (err: unknown) {
+    schedStatus = {
+      ok: false,
+      driver: schedDriver,
+      installed: false,
+      detail: err instanceof Error ? err.message : String(err)
+    };
+  }
+  checks.push({
+    name: 'scheduler',
+    status: schedStatus.installed ? 'pass' : 'warn',
+    detail: schedStatus.installed
+      ? `${schedDriver}: ${schedStatus.detail}`
+      : `${schedDriver}: ${schedStatus.detail} (optional; run "crealoop schedule install" or "crealoop schedule watch")`
+  });
 
   const passed = checks.filter((c) => c.status === 'pass').length;
   const warned = checks.filter((c) => c.status === 'warn').length;

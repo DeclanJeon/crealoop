@@ -23,6 +23,7 @@ export const en = {
 
   // Draft & QA
   'draft.title': 'Stage 0: Pre-publish hypothesis & QA gates',
+  'draft.preloaded': 'Stage 0 memory preloaded ({lane}): rules={rules}, locked anti-patterns={lockedAnti}, recent predictions={predictions}, lessons={lessons}.',
   'draft.passed': 'Draft {id} registered in lane {lane}.',
   'draft.blocked': 'Draft blocked by QA gate ({gate}): {reasons}',
   'draft.warn': 'QA warning ({gate}): {reasons}',

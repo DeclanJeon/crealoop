@@ -10,6 +10,7 @@ import type {
 } from '../types.js';
 import { getPlatformDefaults } from './manual-csv.js';
 import {
+  DEFAULT_CAPTURE_SETTLE_MS,
   asRecord,
   buildNormalizedSnapshot,
   captureBrowserPage,
@@ -202,32 +203,107 @@ export function parseXAnalyticsPayload(
   });
 }
 
-function collectGraphqlTweets(node: unknown, out: Record<string, unknown>[], depth: number = 0): void {
-  if (depth > 12 || !node || typeof node !== 'object') return;
+function hasXPostIdentifier(raw: unknown): boolean {
+  const outer = asRecord(raw);
+  if (!outer) return false;
+  const obj = asRecord(outer.tweet) ?? outer;
+  const legacy = asRecord(obj.legacy);
+  const rawUrl = pickString(obj.url, legacy?.url);
+  const urlIdMatch = rawUrl?.match(/\/status\/(\d+)/);
+  return Boolean(
+    pickString(obj.id, obj.rest_id, obj.tweet_id, obj.id_str, legacy?.id_str, urlIdMatch?.[1])
+  );
+}
+
+function isLikelyTweetRecord(rec: Record<string, unknown>): boolean {
+  if (rec.__typename === 'User') return false;
+  if (Array.isArray(rec.items) || Array.isArray(rec.edges) || Array.isArray(rec.entries)) {
+    return false;
+  }
+  if ('tweet_results' in rec || 'tweets_results' in rec || 'timeline_v2' in rec) {
+    return false;
+  }
+  if (!hasXPostIdentifier(rec)) {
+    return false;
+  }
+  if (rec.__typename === 'Tweet') return true;
+  const legacy = asRecord(rec.legacy);
+  if (
+    legacy &&
+    (legacy.full_text !== undefined ||
+      legacy.text !== undefined ||
+      legacy.favorite_count !== undefined ||
+      legacy.reply_count !== undefined ||
+      legacy.retweet_count !== undefined ||
+      legacy.id_str !== undefined)
+  ) {
+    return true;
+  }
+  const rawUrl = pickString(rec.url, legacy?.url);
+  return Boolean(
+    rec.full_text !== undefined ||
+      rec.text !== undefined ||
+      rec.views !== undefined ||
+      rec.public_metrics !== undefined ||
+      rec.non_public_metrics !== undefined ||
+      rec.organic_metrics !== undefined ||
+      rawUrl?.match(/\/status\/(\d+)/)
+  );
+}
+
+function collectGraphqlTweets(
+  node: unknown,
+  out: Record<string, unknown>[],
+  depth: number = 0,
+  inTweetsResults: boolean = false
+): void {
+  if (depth > 18 || !node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
     for (const item of node) {
-      collectGraphqlTweets(item, out, depth + 1);
+      collectGraphqlTweets(item, out, depth + 1, inTweetsResults);
     }
     return;
   }
   const rec = node as Record<string, unknown>;
-  if (rec.tweet_results && asRecord(rec.tweet_results)?.result) {
-    const res = asRecord(asRecord(rec.tweet_results)!.result);
-    const inner = asRecord(res?.tweet) ?? res;
-    if (inner && (pickString(inner.rest_id, inner.id) || asRecord(inner.legacy))) {
-      out.push(inner);
+  if (rec.tweet_results && typeof rec.tweet_results === 'object') {
+    const trRec = asRecord(rec.tweet_results);
+    if (trRec?.result && typeof trRec.result === 'object') {
+      const res = asRecord(trRec.result);
+      const inner = asRecord(res?.tweet) ?? res;
+      if (inner && (pickString(inner.rest_id, inner.id, inner.tweet_id, inner.id_str) || asRecord(inner.legacy))) {
+        out.push(inner);
+      }
+      return;
+    }
+    collectGraphqlTweets(rec.tweet_results, out, depth + 1, true);
+  }
+  if (rec.tweets_results && typeof rec.tweets_results === 'object') {
+    collectGraphqlTweets(rec.tweets_results, out, depth + 1, true);
+  }
+  if (inTweetsResults) {
+    if (rec.result && typeof rec.result === 'object') {
+      const res = asRecord(rec.result);
+      const inner = asRecord(res?.tweet) ?? res;
+      if (inner && isLikelyTweetRecord(inner)) {
+        out.push(inner);
+        return;
+      }
+    }
+    if (isLikelyTweetRecord(rec)) {
+      out.push(rec);
       return;
     }
   }
-  for (const val of Object.values(rec)) {
+  for (const [key, val] of Object.entries(rec)) {
+    if (key === 'tweet_results' || key === 'tweets_results') continue;
     if (val && typeof val === 'object') {
-      collectGraphqlTweets(val, out, depth + 1);
+      collectGraphqlTweets(val, out, depth + 1, inTweetsResults);
     }
   }
 }
 
 function hasTimelineOrAnalyticsContainer(node: unknown, depth: number = 0): boolean {
-  if (depth > 8 || !node || typeof node !== 'object') return false;
+  if (depth > 12 || !node || typeof node !== 'object') return false;
   if (Array.isArray(node)) {
     return node.some((item) => hasTimelineOrAnalyticsContainer(item, depth + 1));
   }
@@ -237,7 +313,7 @@ function hasTimelineOrAnalyticsContainer(node: unknown, depth: number = 0): bool
   }
   for (const [key, val] of Object.entries(rec)) {
     if (!val || typeof val !== 'object') continue;
-    if (/^(?:account_analytics|content_analytics|analytics)$/i.test(key)) {
+    if (/^(?:account_analytics|content_analytics|analytics|tweets_results)$/i.test(key)) {
       return true;
     }
     if (/^(?:timeline|timeline_v2)$/i.test(key)) {
@@ -263,6 +339,7 @@ function extractXBatch(
   nowIso: string
 ): { posts: NormalizedPostSnapshot[]; recognized: boolean } {
   let rawItems: unknown[] | null = null;
+  let fromGraphql = false;
 
   if (Array.isArray(payload)) {
     rawItems = payload;
@@ -282,8 +359,10 @@ function extractXBatch(
     } else if (obj.data && typeof obj.data === 'object') {
       const gqlTweets: Record<string, unknown>[] = [];
       collectGraphqlTweets(obj.data, gqlTweets);
-      if (gqlTweets.length > 0 || hasTimelineOrAnalyticsContainer(obj.data)) {
-        rawItems = gqlTweets;
+      const validGql = gqlTweets.filter((item) => hasXPostIdentifier(item));
+      if (validGql.length > 0 || hasTimelineOrAnalyticsContainer(obj.data)) {
+        rawItems = validGql;
+        fromGraphql = true;
       }
     } else if (pickString(obj.id, obj.rest_id, obj.tweet_id)) {
       rawItems = [obj];
@@ -292,6 +371,15 @@ function extractXBatch(
 
   if (!rawItems) {
     return { recognized: false, posts: [] };
+  }
+
+  if (fromGraphql) {
+    const posts: NormalizedPostSnapshot[] = [];
+    for (const item of rawItems) {
+      if (!hasXPostIdentifier(item)) continue;
+      posts.push(normalizeWithLaneDetection(item, ctx, nowIso));
+    }
+    return { recognized: true, posts };
   }
 
   return {
@@ -406,7 +494,7 @@ export class XProvider implements ProviderAdapter {
 
   constructor(opts: Tier1ProviderOptions = {}) {
     this.fetchFn = opts.fetchImpl ?? globalThis.fetch;
-    this.settleMs = opts.settleMs ?? 120;
+    this.settleMs = opts.settleMs ?? DEFAULT_CAPTURE_SETTLE_MS;
     this.now = opts.now ?? (() => new Date().toISOString());
   }
 
@@ -526,6 +614,8 @@ export class XProvider implements ProviderAdapter {
     const captured = await captureBrowserPage(driver, url, {
       urlPattern: X_NETWORK_RE,
       settleMs: this.settleMs,
+      shouldStopWaiting: (events) =>
+        events.some((ev) => /contentPageQuery|UserTweets|analytics/i.test(ev.url)),
       evaluateDom: evaluateXDom
     });
 

@@ -278,6 +278,11 @@ export async function fetchJsonWithAuth(
   return { authExpired: false, status: res.status, data };
 }
 
+/** Default settle timeout (ms) when capturing live browser network payloads. */
+export const DEFAULT_CAPTURE_SETTLE_MS = 2500;
+/** Default quiet window (ms) after at least one matched JSON response arrives. */
+export const DEFAULT_CAPTURE_QUIET_MS = 350;
+
 /**
  * Open a temporary page via `BrowserDriver`, intercept JSON responses matching `urlPattern`,
  * run strict auth-expiry detection, and execute `evaluateDom(page)` as fallback.
@@ -288,15 +293,20 @@ export async function captureBrowserPage<T>(
   opts: {
     urlPattern: string | RegExp;
     settleMs?: number;
+    quietMs?: number;
+    shouldStopWaiting?: (events: JsonResponseEvent[]) => boolean;
     evaluateDom: (page: BrowserPage) => Promise<T>;
   }
 ): Promise<BrowserCaptureResult<T>> {
   const jsonEvents: JsonResponseEvent[] = [];
+  let lastEventAt = 0;
   const off = driver.onJsonResponse(opts.urlPattern, (event) => {
     jsonEvents.push(event);
+    lastEventAt = Date.now();
   });
 
-  const settleMs = opts.settleMs ?? 120;
+  const settleMs = Math.max(0, opts.settleMs ?? DEFAULT_CAPTURE_SETTLE_MS);
+  const quietMs = Math.max(0, opts.quietMs ?? DEFAULT_CAPTURE_QUIET_MS);
 
   try {
     return await driver.withTempPage(url, async (page) => {
@@ -316,18 +326,36 @@ export async function captureBrowserPage<T>(
         };
       }
 
-      if (settleMs > 0 && jsonEvents.length === 0) {
+      if (settleMs > 0) {
         const deadline = Date.now() + settleMs;
-        while (Date.now() < deadline && jsonEvents.length === 0) {
-          await new Promise((r) => setTimeout(r, Math.min(25, Math.max(1, deadline - Date.now()))));
+        let waited = false;
+        while (Date.now() < deadline) {
+          if (opts.shouldStopWaiting?.(jsonEvents)) {
+            break;
+          }
+          if (jsonEvents.length > 0 && Date.now() - lastEventAt >= quietMs) {
+            break;
+          }
+          const remainingToDeadline = deadline - Date.now();
+          if (remainingToDeadline <= 0) break;
+          let sleepMs = Math.min(25, remainingToDeadline);
+          if (jsonEvents.length > 0 && quietMs > 0) {
+            const remainingQuiet = quietMs - (Date.now() - lastEventAt);
+            if (remainingQuiet <= 0) break;
+            sleepMs = Math.min(sleepMs, remainingQuiet);
+          }
+          waited = true;
+          await new Promise((r) => setTimeout(r, Math.max(1, sleepMs)));
         }
-        meta = await readMeta();
-        if (detectAuthExpired(meta.currentUrl, meta.currentTitle, meta.currentBody)) {
-          return {
-            kind: 'auth_expired' as const,
-            url: meta.currentUrl,
-            title: meta.currentTitle
-          };
+        if (waited) {
+          meta = await readMeta();
+          if (detectAuthExpired(meta.currentUrl, meta.currentTitle, meta.currentBody)) {
+            return {
+              kind: 'auth_expired' as const,
+              url: meta.currentUrl,
+              title: meta.currentTitle
+            };
+          }
         }
       }
 

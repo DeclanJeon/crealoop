@@ -10,6 +10,7 @@ import type {
 } from '../types.js';
 import { getPlatformDefaults } from './manual-csv.js';
 import {
+  DEFAULT_CAPTURE_SETTLE_MS,
   asRecord,
   buildNormalizedSnapshot,
   captureBrowserPage,
@@ -38,7 +39,12 @@ const YOUTUBE_STUDIO_NETWORK_RE = /youtubei\/v1\/(?:creator|analytics|browse|acc
 function parseIsoDurationSeconds(raw: unknown): number | undefined {
   if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
   if (typeof raw !== 'string') return undefined;
-  const match = raw.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i);
+  const trimmed = raw.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : undefined;
+  }
+  const match = trimmed.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i);
   if (!match) return undefined;
   const h = Number(match[1] ?? 0);
   const m = Number(match[2] ?? 0);
@@ -103,6 +109,7 @@ export function parseYouTubeStudioPayload(
 
   const snippet = asRecord(obj.snippet);
   const metrics = asRecord(obj.metrics) ?? asRecord(obj.statistics);
+  const publicMetrics = asRecord(obj.publicMetrics);
   const contentDetails = asRecord(obj.contentDetails);
 
   const videoId = pickString(obj.videoId, obj.video_id, obj.id, obj.externalId);
@@ -110,24 +117,41 @@ export function parseYouTubeStudioPayload(
     throw new Error('YouTube payload entry missing videoId/id');
   }
 
-  const title = pickString(obj.title, snippet?.title, obj.hook_text, obj.text) ?? '';
+  const titleObj = asRecord(obj.title);
+  const title =
+    pickString(obj.title, titleObj?.simpleText, snippet?.title, obj.hook_text, obj.text) ?? '';
   const durationSec = parseIsoDurationSeconds(
     pickDefined(obj.lengthSeconds, obj.durationSec, obj.duration_sec, contentDetails?.duration)
   );
+  const rawUrlCandidate = pickString(obj.url, obj.watchUrl);
+  const normalizedRawUrl =
+    rawUrlCandidate && rawUrlCandidate.startsWith('/')
+      ? `https://www.youtube.com${rawUrlCandidate}`
+      : rawUrlCandidate;
   const explicitFormat = pickString(obj.format);
   const isShorts =
     obj.isShorts === true ||
     obj.is_short === true ||
+    Boolean(normalizedRawUrl?.includes('/shorts/')) ||
     (durationSec !== undefined && durationSec > 0 && durationSec <= 60);
   const format = explicitFormat ?? (isShorts ? 'shorts' : 'video');
   const url =
-    pickString(obj.url) ??
+    normalizedRawUrl ??
     (format === 'shorts'
       ? `https://www.youtube.com/shorts/${videoId}`
       : `https://www.youtube.com/watch?v=${videoId}`);
 
   const views = parseMetricNumber(
-    pickDefined(obj.views, obj.viewCount, metrics?.views, metrics?.viewCount, 0) as string | number
+    pickDefined(
+      obj.views,
+      obj.viewCount,
+      metrics?.views,
+      metrics?.viewCount,
+      publicMetrics?.externalViewCount,
+      publicMetrics?.viewCount,
+      publicMetrics?.views,
+      0
+    ) as string | number
   );
   const impressionsRaw = pickDefined(
     obj.impressions,
@@ -172,7 +196,15 @@ export function parseYouTubeStudioPayload(
   );
 
   const likes = parseMetricNumber(
-    pickDefined(obj.likes, obj.likeCount, metrics?.likes, metrics?.likeCount, 0) as string | number
+    pickDefined(
+      obj.likes,
+      obj.likeCount,
+      metrics?.likes,
+      metrics?.likeCount,
+      publicMetrics?.likeCount,
+      publicMetrics?.likes,
+      0
+    ) as string | number
   );
   const replies = parseMetricNumber(
     pickDefined(
@@ -181,15 +213,36 @@ export function parseYouTubeStudioPayload(
       obj.replies,
       metrics?.comments,
       metrics?.commentCount,
+      publicMetrics?.commentCount,
+      publicMetrics?.comments,
       0
     ) as string | number
   );
   const reposts = parseMetricNumber(
-    pickDefined(obj.shares, obj.shareCount, obj.reposts, metrics?.shares, 0) as string | number
+    pickDefined(
+      obj.shares,
+      obj.shareCount,
+      obj.reposts,
+      metrics?.shares,
+      publicMetrics?.shareCount,
+      publicMetrics?.shares,
+      0
+    ) as string | number
   );
 
+  const publishedTimeSec =
+    obj.timePublishedSec !== undefined && String(obj.timePublishedSec) !== '0'
+      ? obj.timePublishedSec
+      : undefined;
   const postedAt = normalizeTimestamp(
-    pickDefined(obj.publishedAt, obj.published_at, snippet?.publishedAt, obj.timePublishedSec, obj.posted_at),
+    pickDefined(
+      obj.publishedAt,
+      obj.published_at,
+      snippet?.publishedAt,
+      publishedTimeSec,
+      obj.timeCreatedSeconds,
+      obj.posted_at
+    ),
     nowIso
   );
   const at = normalizeTimestamp(obj.at, nowIso);
@@ -254,10 +307,12 @@ function extractYouTubeBatch(
     return { recognized: false, posts: [] };
   }
 
+  const dataObj = asRecord(obj.data);
   const listCandidate = pickDefined(
     Array.isArray(obj.videos) ? obj.videos : undefined,
     Array.isArray(obj.items) ? obj.items : undefined,
-    Array.isArray(obj.data) ? obj.data : undefined
+    Array.isArray(obj.data) ? obj.data : undefined,
+    Array.isArray(dataObj?.videos) ? (dataObj!.videos as unknown[]) : undefined
   );
   if (listCandidate) {
     return {
@@ -376,7 +431,7 @@ export class YouTubeProvider implements ProviderAdapter {
 
   constructor(opts: Tier1ProviderOptions = {}) {
     this.fetchFn = opts.fetchImpl ?? globalThis.fetch;
-    this.settleMs = opts.settleMs ?? 120;
+    this.settleMs = opts.settleMs ?? DEFAULT_CAPTURE_SETTLE_MS;
     this.now = opts.now ?? (() => new Date().toISOString());
   }
 

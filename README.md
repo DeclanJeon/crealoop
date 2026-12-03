@@ -74,7 +74,15 @@ flowchart LR
 ### 1. Run the 10-second offline sandbox
 
 ```bash
+# Run from npm or directly from GitHub
 npx crealoop demo
+npx github:DeclanJeon/crealoop demo
+
+# Or clone locally and link the CLI binary
+git clone https://github.com/DeclanJeon/crealoop.git
+cd crealoop
+npm install && npm run build && npm link
+crealoop demo
 ```
 
 Creates an isolated temporary workspace, demonstrates a `G-ANTI` pre-publish block, registers a valid prediction, collects a `miss` and `win_outlier`, runs a deterministic diagnosis, and generates `00_Dashboard.md` with zero credentials or network calls.
@@ -82,10 +90,13 @@ Creates an isolated temporary workspace, demonstrates a `G-ANTI` pre-publish blo
 ### 2. Initialize a workspace & launch the interactive TUI
 
 ```bash
-# Workspace-local setup (<dir>/.crealoop)
-npx crealoop init --workspace . --lang en
+# Interactive one-stop wizard (multi-platform, Jev QA, CDP scan + optional auth)
+crealoop init --workspace . --lang en
 
-# Or launch the interactive menu directly
+# Or non-interactive multi-platform + Jev setup
+npx crealoop init --workspace . --lang en --platforms youtube,x,threads --decision pi --non-interactive
+
+# Launch the interactive menu directly
 npx crealoop --workspace .
 ```
 
@@ -100,7 +111,15 @@ If `--workspace` is omitted, `crealoop` stores configuration and state in your O
 ### 1. 인증 없이 10초 샌드박스 체험
 
 ```bash
+# npm 또는 GitHub에서 바로 실행
 npx crealoop demo --lang ko
+npx github:DeclanJeon/crealoop demo --lang ko
+
+# 또는 저장소를 클론한 뒤 로컬 빌드 및 링크로 실행
+git clone https://github.com/DeclanJeon/crealoop.git
+cd crealoop
+npm install && npm run build && npm link
+crealoop demo --lang ko
 ```
 
 네트워크나 API 키 없이 임시 샌드박스에서 `G-ANTI` 사전 차단, `miss` / `win_outlier` 수집, 구조화된 원인 진단, `00_Dashboard.md` 생성까지 전체 폐루프를 즉시 체험할 수 있습니다.
@@ -108,8 +127,11 @@ npx crealoop demo --lang ko
 ### 2. 워크스페이스 초기화 및 대화형 메뉴 실행
 
 ```bash
-# 현재 프로젝트에 로컬 워크스페이스(.crealoop) 초기화
-npx crealoop init --workspace . --lang ko
+# 원스톱 대화형 마법사로 초기화 (다중 플랫폼, Jev QA, CDP 포트 감지 및 즉시 인증)
+crealoop init --workspace . --lang ko
+
+# 또는 비대화형 플래그로 다중 플랫폼 및 Jev 설정
+npx crealoop init --workspace . --lang ko --platforms youtube,x,threads --decision pi --non-interactive
 
 # 대화형 TUI 메뉴 실행
 npx crealoop --workspace . --lang ko

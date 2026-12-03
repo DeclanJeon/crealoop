@@ -25,6 +25,7 @@ export const ko: Record<I18nKey, string> = {
 
   // Draft & QA
   'draft.title': 'Stage 0: 발행 전 수요 가설 및 QA 게이트',
+  'draft.preloaded': 'Stage 0 메모리 프리로드 ({lane}): 규칙={rules}, 잠긴 안티패턴={lockedAnti}, 최근 예측={predictions}, 교훈={lessons}.',
   'draft.passed': '초안 {id}이(가) 레인 {lane}에 등록되었습니다.',
   'draft.blocked': 'QA 게이트({gate})에 의해 차단되었습니다: {reasons}',
   'draft.warn': 'QA 경고 ({gate}): {reasons}',

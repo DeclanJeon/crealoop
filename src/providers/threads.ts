@@ -10,6 +10,7 @@ import type {
 } from '../types.js';
 import { getPlatformDefaults } from './manual-csv.js';
 import {
+  DEFAULT_CAPTURE_SETTLE_MS,
   asRecord,
   buildNormalizedSnapshot,
   captureBrowserPage,
@@ -264,6 +265,117 @@ export function parseThreadsPayload(
   });
 }
 
+function hasThreadsPostIdentifier(raw: unknown): boolean {
+  const outer = asRecord(raw);
+  if (!outer) return false;
+  const obj = asRecord(outer.post) ?? asRecord(outer.node) ?? outer;
+  const rawUrl = pickString(obj.permalink, obj.url);
+  const slug =
+    pickString(obj.slug, obj.code) ?? (rawUrl ? extractSlugFromThreadsUrl(rawUrl) : undefined);
+  return Boolean(pickString(obj.id, obj.pk, slug));
+}
+
+function isLikelyThreadsPost(rec: Record<string, unknown>): boolean {
+  if (
+    Array.isArray(rec.edges) ||
+    Array.isArray(rec.items) ||
+    Array.isArray(rec.media) ||
+    Array.isArray(rec.threads) ||
+    'xdtTextAppViewer' in rec ||
+    'xigTextAppViewer' in rec ||
+    Object.keys(rec).some((k) => /^xth_insights_/i.test(k))
+  ) {
+    return false;
+  }
+  const rawUrl = pickString(rec.permalink, rec.url);
+  const slugOrCode =
+    pickString(rec.slug, rec.code) ?? (rawUrl ? extractSlugFromThreadsUrl(rawUrl) : undefined);
+  if (slugOrCode) return true;
+  if (!pickString(rec.id, rec.pk)) return false;
+  return Boolean(
+    rec.caption !== undefined ||
+      rec.text !== undefined ||
+      rec.hook_text !== undefined ||
+      rec.text_post_app_info !== undefined ||
+      rec.media_type !== undefined ||
+      rec.insights !== undefined ||
+      rec.like_count !== undefined ||
+      rec.likes !== undefined ||
+      rec.views !== undefined ||
+      rec.view_count !== undefined ||
+      rec.replies !== undefined ||
+      rec.reply_count !== undefined ||
+      rec.taken_at !== undefined ||
+      rec.timestamp !== undefined
+  );
+}
+
+function collectGraphqlThreads(
+  node: unknown,
+  out: Record<string, unknown>[],
+  depth: number = 0
+): void {
+  if (depth > 16 || !node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectGraphqlThreads(item, out, depth + 1);
+    }
+    return;
+  }
+  const rec = node as Record<string, unknown>;
+  if (rec.post && typeof rec.post === 'object') {
+    const postObj = asRecord(rec.post);
+    if (postObj && isLikelyThreadsPost(postObj)) {
+      out.push(postObj);
+      return;
+    }
+  }
+  if (rec.node && typeof rec.node === 'object') {
+    const nodeObj = asRecord(rec.node);
+    const nestedPost = asRecord(nodeObj?.post);
+    if (nestedPost && isLikelyThreadsPost(nestedPost)) {
+      out.push(nestedPost);
+      return;
+    }
+    if (nodeObj && isLikelyThreadsPost(nodeObj)) {
+      out.push(nodeObj);
+      return;
+    }
+  }
+  if (isLikelyThreadsPost(rec)) {
+    out.push(rec);
+    return;
+  }
+
+  for (const val of Object.values(rec)) {
+    if (val && typeof val === 'object') {
+      collectGraphqlThreads(val, out, depth + 1);
+    }
+  }
+}
+
+function hasThreadsContainer(node: unknown, depth: number = 0): boolean {
+  if (depth > 12 || !node || typeof node !== 'object') return false;
+  if (Array.isArray(node)) {
+    return node.some((item) => hasThreadsContainer(item, depth + 1));
+  }
+  const rec = node as Record<string, unknown>;
+  if (
+    Array.isArray(rec.threads) ||
+    Array.isArray(rec.edges) ||
+    Array.isArray(rec.items) ||
+    Array.isArray(rec.media)
+  ) {
+    return true;
+  }
+  for (const val of Object.values(rec)) {
+    if (val && typeof val === 'object' && hasThreadsContainer(val, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function extractThreadsBatch(
   payload: unknown,
   lane: string,
@@ -297,10 +409,32 @@ function extractThreadsBatch(
     };
   }
 
+  if (obj.data && typeof obj.data === 'object') {
+    const gqlPosts: Record<string, unknown>[] = [];
+    collectGraphqlThreads(obj.data, gqlPosts);
+    const valid = gqlPosts.filter((item) => hasThreadsPostIdentifier(item));
+    if (valid.length > 0 || hasThreadsContainer(obj.data)) {
+      return {
+        recognized: true,
+        posts: valid.map((item) => parseThreadsPayload(item, lane, laneConfig, nowIso))
+      };
+    }
+  }
+
   if (pickString(obj.id, obj.slug, obj.code)) {
     return {
       recognized: true,
       posts: [parseThreadsPayload(obj, lane, laneConfig, nowIso)]
+    };
+  }
+
+  const gqlFallback: Record<string, unknown>[] = [];
+  collectGraphqlThreads(obj, gqlFallback);
+  const validFallback = gqlFallback.filter((item) => hasThreadsPostIdentifier(item));
+  if (validFallback.length > 0) {
+    return {
+      recognized: true,
+      posts: validFallback.map((item) => parseThreadsPayload(item, lane, laneConfig, nowIso))
     };
   }
 
@@ -335,6 +469,20 @@ async function evaluateThreadsDom(page: BrowserPage): Promise<unknown> {
       return suffixMatch?.[1];
     };
 
+    const getParent = (el: Element): Element | null =>
+      el.parentElement ?? (el as unknown as { parent?: Element | null }).parent ?? null;
+
+    const countUniqueSlugs = (el: Element): number => {
+      const slugs = new Set<string>();
+      const links = Array.from(el.querySelectorAll('a[href*="/post/"]'));
+      for (const link of links) {
+        const h = link.getAttribute('href') || '';
+        const m = h.match(/\/post\/([^/?#]+)/);
+        if (m?.[1]) slugs.add(m[1]);
+      }
+      return slugs.size;
+    };
+
     const rawItems: Record<string, unknown>[] = [];
     for (const anchor of postLinks) {
       const href = anchor.getAttribute('href') || '';
@@ -342,28 +490,57 @@ async function evaluateThreadsDom(page: BrowserPage): Promise<unknown> {
       if (!slugMatch) continue;
       const slug = slugMatch[1];
 
-      const container =
-        anchor.closest('[data-pressable-container], article, [role="article"]') ||
-        anchor.closest('div') ||
-        anchor;
-      const ariaChunks = Array.from(
-        container.querySelectorAll(
-          '[role="button"], [aria-label*="조회"], [aria-label*="views"], [aria-label*="좋아요"], [aria-label*="likes"], [aria-label*="답글"], [aria-label*="replies"], [aria-label*="리포스트"], [aria-label*="reposts"], [aria-label]'
-        )
-      )
-        .map((el) => `${el.getAttribute('aria-label') || ''} ${el.textContent || ''}`.trim())
+      let container: Element | null =
+        anchor.closest('[data-pressable-container], article, [role="article"]');
+      if (!container || countUniqueSlugs(container) !== 1) {
+        let highestSingle: Element | null = null;
+        let cur: Element | null = getParent(anchor);
+        while (cur) {
+          const tag = ((cur as { tagName?: string }).tagName || '').toLowerCase();
+          const role = cur.getAttribute?.('role') || '';
+          if (tag === 'body' || tag === 'html' || tag === 'main' || role === 'main') {
+            break;
+          }
+          if (countUniqueSlugs(cur) === 1) {
+            highestSingle = cur;
+            cur = getParent(cur);
+          } else {
+            break;
+          }
+        }
+        container = highestSingle ?? getParent(anchor) ?? anchor;
+      }
+
+      const containerAria = container.getAttribute?.('aria-label') || '';
+      const ariaChunks = [
+        containerAria,
+        ...Array.from(
+          container.querySelectorAll(
+            '[role="button"], [aria-label*="조회"], [aria-label*="views"], [aria-label*="좋아요"], [aria-label*="likes"], [aria-label*="답글"], [aria-label*="replies"], [aria-label*="리포스트"], [aria-label*="reposts"], [aria-label]'
+          )
+        ).map((el) => `${el.getAttribute('aria-label') || ''} ${el.textContent || ''}`.trim())
+      ]
         .filter(Boolean)
         .join(' | ');
-      const fullText = `${ariaChunks} | ${container.textContent || ''}`.replace(/\s+/g, ' ').trim();
+      const plainText = (container.textContent || '').replace(/\s+/g, ' ').trim();
+      const pickMetric = (pattern: string): string | undefined =>
+        extractMetric(ariaChunks, pattern) ?? extractMetric(plainText, pattern);
 
-      const viewsVal = extractMetric(fullText, '조회(?:수)?|views?');
-      const likesVal = extractMetric(fullText, '좋아요|likes?');
-      const repliesVal = extractMetric(fullText, '답글|댓글|repl(?:y|ies)');
-      const repostsVal = extractMetric(fullText, '리포스트|재게시|reposts?');
-      const quotesVal = extractMetric(fullText, '인용|quotes?');
+      const viewsVal = pickMetric('조회(?:수)?|views?');
+      const likesVal = pickMetric('좋아요|likes?');
+      const repliesVal = pickMetric('답글|댓글|repl(?:y|ies)');
+      const repostsVal = pickMetric('리포스트|재게시|reposts?');
+      const quotesVal = pickMetric('인용|quotes?');
 
-      const textEl = container.querySelector('[dir="auto"], span');
-      const postText = (textEl?.textContent || anchor.textContent || '').trim();
+      const anchorAria = (anchor.getAttribute('aria-label') || '').trim();
+      const anchorText = (anchor.textContent || '').trim();
+      const autoDirText = (container.querySelector('[dir="auto"]')?.textContent || '').trim();
+      const spanText = (container.querySelector('span')?.textContent || '').trim();
+      const postText =
+        anchorAria ||
+        (anchorText.length > 3 || !autoDirText ? anchorText : autoDirText) ||
+        autoDirText ||
+        spanText;
       const timeEl = container.querySelector('time[datetime]');
 
       rawItems.push({
@@ -397,7 +574,7 @@ export class ThreadsProvider implements ProviderAdapter {
 
   constructor(opts: Tier1ProviderOptions = {}) {
     this.fetchFn = opts.fetchImpl ?? globalThis.fetch;
-    this.settleMs = opts.settleMs ?? 120;
+    this.settleMs = opts.settleMs ?? DEFAULT_CAPTURE_SETTLE_MS;
     this.now = opts.now ?? (() => new Date().toISOString());
   }
 
