@@ -1919,3 +1919,76 @@ test('ThreadsProvider isolates multi-post [data-pressable-container] rows and pa
   assert.equal(gqlRes.posts[0].snapshot.views, 2300);
   assert.equal(gqlRes.posts[0].snapshot.replies, 14);
 });
+
+test('XProvider ignores non-tweet utility arrays like hashflags.json and bare non-tweet GraphQL arrays', async () => {
+  const { driver } = createMockDriver({
+    url: 'https://x.com/i/account_analytics/content',
+    title: 'Post analytics / X',
+    jsonResponses: [
+      {
+        url: 'https://x.com/i/api/1.1/hashflags.json',
+        data: [
+          {
+            hashtag: 'demo',
+            starting_timestamp_ms: 1700000000000,
+            ending_timestamp_ms: 1700086400000,
+            asset_url: 'https://abs.twimg.com/hashflags/demo.png',
+            is_hashfetti_enabled: false
+          }
+        ]
+      },
+      {
+        url: 'https://x.com/i/api/graphql/hash0/UtilityList',
+        data: [{ label: 'not a tweet', active: true }]
+      },
+      {
+        url: 'https://x.com/i/api/graphql/hash2/contentPageQuery',
+        data: {
+          data: {
+            viewer_v2: {
+              user_results: {
+                result: {
+                  tweets_results: [
+                    {
+                      id: 'VXNlclR3ZWV0OjIwMDAx',
+                      rest_id: '20001',
+                      result: {
+                        __typename: 'AnalyticsTweet',
+                        rest_id: '20001',
+                        details: {
+                          created_at_ms: Date.parse('2026-12-03T02:00:00.000Z'),
+                          full_text: 'Valid tweet after hashflags array'
+                        },
+                        organic_metrics_total: {
+                          impressions: 1250,
+                          likes: 42,
+                          replies: 3,
+                          reposts: 6
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    ],
+    evaluateResult: null
+  });
+
+  const xp = new XProvider({ settleMs: 0 });
+  const res = await xp.collectOwnPosts({
+    lane: 'x-en',
+    laneConfig: { platform: 'x' },
+    credentials: {},
+    driver
+  });
+
+  assert.equal(res.status, 'ok');
+  assert.equal(res.posts.length, 1);
+  assert.equal(res.posts[0].id, '20001');
+  assert.equal(res.posts[0].snapshot.impressions, 1250);
+  assert.equal(res.posts[0].snapshot.likes, 42);
+});

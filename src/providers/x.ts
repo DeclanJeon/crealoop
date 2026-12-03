@@ -27,7 +27,8 @@ import {
   type Tier1ProviderOptions
 } from './network-dom-helpers.js';
 
-const X_NETWORK_RE = /x\.com\/i\/api\/|twitter\.com\/i\/api\/|graphql|account_analytics|UserTweets/i;
+const X_NETWORK_RE =
+  /(?:x|twitter)\.com\/i\/api\/(?:graphql|2)\/|graphql|account_analytics|UserTweets|contentPageQuery|statuses\/user_timeline/i;
 
 const ORGANIC_METRIC_ALIASES: Record<string, string> = {
   impressions: 'impressions',
@@ -487,19 +488,29 @@ function collectGraphqlTweets(
                 ...(pickString(rec.id) ? { id: rec.id } : {})
               }
             : inner;
-        if (isLikelyTweetRecord(candidate)) {
+        if (hasXPostIdentifier(candidate) && isLikelyTweetRecord(candidate)) {
           out.push(candidate);
           return;
         }
       }
+      return;
     }
-    if (isLikelyTweetRecord(rec)) {
+    if (hasXPostIdentifier(rec) && isLikelyTweetRecord(rec)) {
       out.push(rec);
       return;
     }
   }
   for (const [key, val] of Object.entries(rec)) {
-    if (key === 'tweet_results' || key === 'tweets_results') continue;
+    if (
+      key === 'tweet_results' ||
+      key === 'tweets_results' ||
+      key === 'details' ||
+      key === 'legacy' ||
+      key === 'reply_to_results' ||
+      key === 'core'
+    ) {
+      continue;
+    }
     if (val && typeof val === 'object') {
       collectGraphqlTweets(val, out, depth + 1, inTweetsResults);
     }
@@ -537,6 +548,31 @@ function hasTimelineOrAnalyticsContainer(node: unknown, depth: number = 0): bool
   return false;
 }
 
+const TWEET_LIKE_FIELDS = [
+  'id',
+  'rest_id',
+  'tweet_id',
+  'id_str',
+  'url',
+  'text',
+  'full_text',
+  'hook_text',
+  'legacy',
+  'details',
+  'result',
+  'tweet',
+  'impressions',
+  'likes',
+  'views',
+  'public_metrics',
+  'organic_metrics',
+  'organic_metrics_total'
+] as const;
+
+function hasAnyTweetLikeField(rec: Record<string, unknown>): boolean {
+  return TWEET_LIKE_FIELDS.some((key) => rec[key] !== undefined);
+}
+
 function extractXBatch(
   payload: unknown,
   ctx: ProviderContext,
@@ -546,6 +582,15 @@ function extractXBatch(
   let fromGraphql = false;
 
   if (Array.isArray(payload)) {
+    if (
+      payload.length > 0 &&
+      !payload.some((el) => {
+        const rec = asRecord(el);
+        return rec !== null && hasAnyTweetLikeField(rec);
+      })
+    ) {
+      return { recognized: false, posts: [] };
+    }
     rawItems = payload;
   } else {
     const obj = asRecord(payload);
