@@ -62,7 +62,7 @@ test('crealoop repo contains zero user home paths or hardcoded live API keys', (
   }
 });
 
-test('OSS release documentation, license, and CI workflow exist', () => {
+test('OSS release documentation, license, prepare build script, and CI workflow exist', () => {
   for (const rel of ['LICENSE', 'README.md', 'CONTRIBUTING.md', '.github/workflows/ci.yml']) {
     assert.equal(
       fs.existsSync(path.join(process.cwd(), rel)),
@@ -70,6 +70,10 @@ test('OSS release documentation, license, and CI workflow exist', () => {
       `Expected OSS release file to exist: ${rel}`
     );
   }
+  const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as {
+    scripts?: Record<string, string>;
+  };
+  assert.equal(pkg.scripts?.prepare, 'npm run build');
 });
 
 test('stateCheck accepts legacy SNS state schema layout (synthetic fixture + optional local dir)', () => {

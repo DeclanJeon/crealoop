@@ -75,6 +75,18 @@ export interface InitOptions {
   runAuthFn?: typeof runAuth;
 }
 
+/** Format immediate auth check outcomes for interactive notes and CLI summary lines. */
+export function formatAuthCheckLines(
+  authChecks: ReadonlyArray<{ platform: PlatformId; ok: boolean; message: string }>
+): string[] {
+  return authChecks.map((check) => {
+    const icon = check.ok ? '✓' : '⚠';
+    const detail =
+      check.message.trim() || (check.ok ? 'authenticated' : 'auth failed/timed out');
+    return `${icon} ${check.platform}: ${detail}`;
+  });
+}
+
 /** Result returned by `runInit()`. */
 export interface InitResult {
   ok: boolean;
@@ -273,7 +285,8 @@ async function promptInteractiveInit(
   if (ui.isCancel(memInput)) {
     throw new Error(t(locale, 'cli.cancelled'));
   }
-  const memoryRoot = path.resolve(String(memInput).trim() || defaults.memoryRoot);
+  const memTrimmed = typeof memInput === 'string' ? memInput.trim() : '';
+  const memoryRoot = path.resolve(memTrimmed || defaults.memoryRoot);
 
   const detectedClis = detectAvailableCliAdapters(env);
   const llmOptions: Array<{ value: string; label: string }> = [
@@ -369,7 +382,7 @@ async function promptInteractiveInit(
     if (ui.isCancel(keyInput)) {
       throw new Error(t(locale, 'cli.cancelled'));
     }
-    const trimmed = String(keyInput).trim();
+    const trimmed = typeof keyInput === 'string' ? keyInput.trim() : '';
     if (trimmed) {
       openrouterApiKey = trimmed;
     }
@@ -598,6 +611,12 @@ export async function runInit(opts: InitOptions = {}): Promise<InitResult> {
           message: err instanceof Error ? err.message : String(err)
         });
       }
+    }
+    if (ui && authChecks.length > 0) {
+      ui.note(
+        formatAuthCheckLines(authChecks).join('\n'),
+        locale === 'ko' ? '브라우저 인증 결과' : 'Browser Auth Results'
+      );
     }
   }
 

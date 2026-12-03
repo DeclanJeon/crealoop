@@ -29,10 +29,139 @@ import {
 
 const X_NETWORK_RE = /x\.com\/i\/api\/|twitter\.com\/i\/api\/|graphql|account_analytics|UserTweets/i;
 
+const ORGANIC_METRIC_ALIASES: Record<string, string> = {
+  impressions: 'impressions',
+  impression: 'impressions',
+  impression_count: 'impressions',
+  likes: 'likes',
+  like: 'likes',
+  like_count: 'likes',
+  favorite_count: 'likes',
+  favorites: 'likes',
+  replies: 'replies',
+  reply: 'replies',
+  reply_count: 'replies',
+  reposts: 'reposts',
+  repost: 'reposts',
+  retweets: 'reposts',
+  retweet: 'reposts',
+  retweet_count: 'reposts',
+  repost_count: 'reposts',
+  bookmarks: 'bookmarks',
+  bookmark: 'bookmarks',
+  bookmark_count: 'bookmarks',
+  quotes: 'quotes',
+  quote: 'quotes',
+  quote_count: 'quotes',
+  detail_expands: 'detail_expands',
+  detail_expand: 'detail_expands',
+  detailexpands: 'detail_expands',
+  url_link_clicks: 'detail_expands',
+  link_clicks: 'detail_expands',
+  profile_clicks: 'profile_visits',
+  user_profile_clicks: 'profile_visits',
+  profile_visits: 'profile_visits',
+  profileclicks: 'profile_visits',
+  profilevisits: 'profile_visits'
+};
+
 function optionalMetric(val: unknown): number | undefined {
   if (val === undefined || val === null || val === '') return undefined;
   const parsed = parseMetricNumber(val as string | number);
   return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function normalizeMetricKey(rawKey: string): string {
+  return rawKey
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[\s-]+/g, '_')
+    .toLowerCase()
+    .trim();
+}
+
+function assignOrganicMetric(out: Record<string, number>, rawKey: string, rawVal: unknown): void {
+  const canonical = ORGANIC_METRIC_ALIASES[normalizeMetricKey(rawKey)];
+  if (!canonical) return;
+  const nested = asRecord(rawVal);
+  const candidateVal = nested ? pickDefined(nested.value, nested.count, nested.total) : rawVal;
+  const parsed = optionalMetric(candidateVal);
+  if (parsed !== undefined) {
+    out[canonical] = parsed;
+  }
+}
+
+function extractOrganicMetricsMap(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      const rec = asRecord(entry);
+      if (!rec) continue;
+      const metricName = pickString(
+        rec.metric_type,
+        rec.type,
+        rec.name,
+        rec.key,
+        rec.metric,
+        rec.label
+      );
+      if (metricName) {
+        assignOrganicMetric(
+          out,
+          metricName,
+          pickDefined(rec.metric_value, rec.value, rec.count, rec.total, rec.amount)
+        );
+      } else {
+        for (const [key, val] of Object.entries(rec)) {
+          assignOrganicMetric(out, key, val);
+        }
+      }
+    }
+    return out;
+  }
+  const rec = asRecord(raw);
+  if (rec) {
+    for (const [key, val] of Object.entries(rec)) {
+      assignOrganicMetric(out, key, val);
+    }
+  }
+  return out;
+}
+
+function unwrapXPayloadObject(outer: Record<string, unknown>): Record<string, unknown> {
+  const directTweet = asRecord(outer.tweet);
+  if (directTweet) return directTweet;
+  const resultObj = asRecord(outer.result);
+  if (resultObj) {
+    return asRecord(resultObj.tweet) ?? resultObj;
+  }
+  return outer;
+}
+
+function isNonTweetNode(rec: Record<string, unknown>): boolean {
+  return rec.__typename === 'User' || rec.__typename === 'TweetTombstone' || 'tombstone' in rec;
+}
+
+function resolveXPostId(
+  outer: Record<string, unknown>,
+  obj: Record<string, unknown>,
+  details: Record<string, unknown> | null,
+  legacy: Record<string, unknown> | null,
+  rawUrl?: string
+): string | undefined {
+  const urlIdMatch = rawUrl?.match(/\/status\/(\d+)/);
+  return pickString(
+    obj.rest_id,
+    obj.tweet_id,
+    obj.id_str,
+    legacy?.id_str,
+    details?.rest_id,
+    details?.tweet_id,
+    details?.id_str,
+    obj !== outer ? outer.rest_id : undefined,
+    obj.id,
+    obj !== outer ? outer.id : undefined,
+    urlIdMatch?.[1]
+  );
 }
 
 function normalizeXUrl(rawUrl: string | undefined, id: string, handle?: string): string {
@@ -67,29 +196,36 @@ export function parseXAnalyticsPayload(
     throw new Error('X payload entry must be an object');
   }
 
-  const obj = asRecord(outer.tweet) ?? outer;
+  const obj = unwrapXPayloadObject(outer);
+  if (obj.__typename === 'TweetTombstone' || 'tombstone' in obj) {
+    throw new Error('X payload entry is a tombstone');
+  }
+  const details = asRecord(obj.details);
   const legacy = asRecord(obj.legacy);
   const publicM = asRecord(obj.public_metrics);
   const nonPublicM = asRecord(obj.non_public_metrics);
   const organicM = asRecord(obj.organic_metrics);
+  const organicTotalM = extractOrganicMetricsMap(
+    pickDefined(obj.organic_metrics_total, outer.organic_metrics_total)
+  );
   const viewsObj = asRecord(obj.views);
 
-  const rawUrl = pickString(obj.url, legacy?.url);
-  const urlIdMatch = rawUrl?.match(/\/status\/(\d+)/);
-  const id = pickString(
-    obj.id,
-    obj.rest_id,
-    obj.tweet_id,
-    obj.id_str,
-    legacy?.id_str,
-    urlIdMatch?.[1]
-  );
+  const rawUrl = pickString(obj.url, legacy?.url, outer.url);
+  const id = resolveXPostId(outer, obj, details, legacy, rawUrl);
   if (!id) {
     throw new Error('X payload entry missing id/rest_id/status url');
   }
 
   const text =
-    pickString(obj.text, obj.full_text, obj.hook_text, legacy?.full_text, legacy?.text) ?? '';
+    pickString(
+      obj.text,
+      obj.full_text,
+      obj.hook_text,
+      details?.full_text,
+      details?.text,
+      legacy?.full_text,
+      legacy?.text
+    ) ?? '';
   const handle = pickString(obj.username, obj.screen_name, laneConfig?.handle);
   const url = normalizeXUrl(rawUrl, id, handle);
 
@@ -100,6 +236,7 @@ export function parseXAnalyticsPayload(
       viewsObj?.count,
       nonPublicM?.impression_count,
       organicM?.impression_count,
+      organicTotalM.impressions,
       publicM?.impression_count,
       0
     ) as string | number
@@ -111,6 +248,7 @@ export function parseXAnalyticsPayload(
       obj.favorite_count,
       publicM?.like_count,
       organicM?.like_count,
+      organicTotalM.likes,
       legacy?.favorite_count,
       0
     ) as string | number
@@ -121,6 +259,7 @@ export function parseXAnalyticsPayload(
       obj.reply_count,
       publicM?.reply_count,
       organicM?.reply_count,
+      organicTotalM.replies,
       legacy?.reply_count,
       0
     ) as string | number
@@ -132,26 +271,57 @@ export function parseXAnalyticsPayload(
       obj.retweet_count,
       publicM?.retweet_count,
       organicM?.retweet_count,
+      organicTotalM.reposts,
       legacy?.retweet_count,
       0
     ) as string | number
   );
 
   const saves = optionalMetric(
-    pickDefined(obj.bookmarks, obj.bookmark_count, obj.saves, publicM?.bookmark_count, legacy?.bookmark_count)
+    pickDefined(
+      obj.bookmarks,
+      obj.bookmark_count,
+      obj.saves,
+      publicM?.bookmark_count,
+      organicTotalM.bookmarks,
+      legacy?.bookmark_count
+    )
   );
   const quotes = optionalMetric(
-    pickDefined(obj.quotes, obj.quote_count, publicM?.quote_count, legacy?.quote_count)
+    pickDefined(
+      obj.quotes,
+      obj.quote_count,
+      publicM?.quote_count,
+      organicTotalM.quotes,
+      legacy?.quote_count
+    )
   );
   const detailExpands = optionalMetric(
-    pickDefined(obj.detail_expands, nonPublicM?.url_link_clicks, organicM?.url_link_clicks)
+    pickDefined(
+      obj.detail_expands,
+      nonPublicM?.url_link_clicks,
+      organicM?.url_link_clicks,
+      organicTotalM.detail_expands
+    )
   );
   const profileVisits = optionalMetric(
-    pickDefined(obj.profile_visits, nonPublicM?.user_profile_clicks, organicM?.user_profile_clicks)
+    pickDefined(
+      obj.profile_visits,
+      nonPublicM?.user_profile_clicks,
+      organicM?.user_profile_clicks,
+      organicTotalM.profile_visits
+    )
   );
 
   const postedAt = normalizeTimestamp(
-    pickDefined(obj.created_at, obj.posted_at, obj.timestamp, legacy?.created_at),
+    pickDefined(
+      obj.created_at,
+      obj.posted_at,
+      obj.timestamp,
+      details?.created_at_ms,
+      details?.created_at,
+      legacy?.created_at
+    ),
     nowIso
   );
   const at = normalizeTimestamp(obj.at, nowIso);
@@ -206,17 +376,20 @@ export function parseXAnalyticsPayload(
 function hasXPostIdentifier(raw: unknown): boolean {
   const outer = asRecord(raw);
   if (!outer) return false;
-  const obj = asRecord(outer.tweet) ?? outer;
+  const obj = unwrapXPayloadObject(outer);
+  if (isNonTweetNode(obj)) {
+    return false;
+  }
+  const details = asRecord(obj.details);
   const legacy = asRecord(obj.legacy);
-  const rawUrl = pickString(obj.url, legacy?.url);
-  const urlIdMatch = rawUrl?.match(/\/status\/(\d+)/);
-  return Boolean(
-    pickString(obj.id, obj.rest_id, obj.tweet_id, obj.id_str, legacy?.id_str, urlIdMatch?.[1])
-  );
+  const rawUrl = pickString(obj.url, legacy?.url, outer.url);
+  return Boolean(resolveXPostId(outer, obj, details, legacy, rawUrl));
 }
 
 function isLikelyTweetRecord(rec: Record<string, unknown>): boolean {
-  if (rec.__typename === 'User') return false;
+  if (isNonTweetNode(rec)) {
+    return false;
+  }
   if (Array.isArray(rec.items) || Array.isArray(rec.edges) || Array.isArray(rec.entries)) {
     return false;
   }
@@ -227,6 +400,18 @@ function isLikelyTweetRecord(rec: Record<string, unknown>): boolean {
     return false;
   }
   if (rec.__typename === 'Tweet') return true;
+  const details = asRecord(rec.details);
+  if (
+    details &&
+    (details.full_text !== undefined ||
+      details.text !== undefined ||
+      details.created_at_ms !== undefined)
+  ) {
+    return true;
+  }
+  if (rec.organic_metrics_total !== undefined) {
+    return true;
+  }
   const legacy = asRecord(rec.legacy);
   if (
     legacy &&
@@ -270,7 +455,13 @@ function collectGraphqlTweets(
     if (trRec?.result && typeof trRec.result === 'object') {
       const res = asRecord(trRec.result);
       const inner = asRecord(res?.tweet) ?? res;
-      if (inner && (pickString(inner.rest_id, inner.id, inner.tweet_id, inner.id_str) || asRecord(inner.legacy))) {
+      if (
+        inner &&
+        !isNonTweetNode(inner) &&
+        (pickString(inner.rest_id, inner.id, inner.tweet_id, inner.id_str) ||
+          asRecord(inner.legacy) ||
+          asRecord(inner.details))
+      ) {
         out.push(inner);
       }
       return;
@@ -284,9 +475,22 @@ function collectGraphqlTweets(
     if (rec.result && typeof rec.result === 'object') {
       const res = asRecord(rec.result);
       const inner = asRecord(res?.tweet) ?? res;
-      if (inner && isLikelyTweetRecord(inner)) {
-        out.push(inner);
-        return;
+      if (inner) {
+        if (isNonTweetNode(inner)) {
+          return;
+        }
+        const candidate =
+          !hasXPostIdentifier(inner) && hasXPostIdentifier(rec)
+            ? {
+                ...inner,
+                ...(pickString(rec.rest_id) ? { rest_id: rec.rest_id } : {}),
+                ...(pickString(rec.id) ? { id: rec.id } : {})
+              }
+            : inner;
+        if (isLikelyTweetRecord(candidate)) {
+          out.push(candidate);
+          return;
+        }
       }
     }
     if (isLikelyTweetRecord(rec)) {
@@ -393,9 +597,20 @@ function normalizeWithLaneDetection(
   ctx: ProviderContext,
   nowIso: string
 ): NormalizedPostSnapshot {
-  const rec = asRecord(item) ?? {};
+  const outer = asRecord(item) ?? {};
+  const rec = unwrapXPayloadObject(outer);
+  const details = asRecord(rec.details);
   const legacy = asRecord(rec.legacy);
-  const text = pickString(rec.text, rec.full_text, rec.hook_text, legacy?.full_text) ?? '';
+  const text =
+    pickString(
+      rec.text,
+      rec.full_text,
+      rec.hook_text,
+      details?.full_text,
+      details?.text,
+      legacy?.full_text,
+      legacy?.text
+    ) ?? '';
 
   let targetLane = ctx.lane;
   let inferred: boolean | undefined;
@@ -614,6 +829,7 @@ export class XProvider implements ProviderAdapter {
     const captured = await captureBrowserPage(driver, url, {
       urlPattern: X_NETWORK_RE,
       settleMs: this.settleMs,
+      quietMs: 800,
       shouldStopWaiting: (events) =>
         events.some((ev) => /contentPageQuery|UserTweets|analytics/i.test(ev.url)),
       evaluateDom: evaluateXDom

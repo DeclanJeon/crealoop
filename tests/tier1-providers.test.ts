@@ -1591,6 +1591,148 @@ test('XProvider parses contentPageQuery viewer_v2.user_results.result.tweets_res
   }
 });
 
+test('XProvider parses live CDP tweets_results[].result.details + organic_metrics_total and waits quietMs=800 past DataSaverMode', async () => {
+  const createdMs = Date.parse('2026-12-03T01:20:00.000Z');
+  const direct = parseXAnalyticsPayload(
+    {
+      id: 'VXNlclR3ZWV0OjE5MDAx',
+      rest_id: '19001',
+      result: {
+        __typename: 'AnalyticsTweet',
+        rest_id: '19001',
+        details: {
+          created_at_ms: createdMs,
+          full_text: 'Live details tweet from direct wrapper'
+        },
+        organic_metrics_total: {
+          impressions: 3100,
+          likes: 77,
+          replies: 8,
+          reposts: 5,
+          bookmarks: 11,
+          profile_clicks: 9,
+          detail_expands: 24
+        },
+        legacy: { entities: { hashtags: [] } }
+      }
+    },
+    'x-en'
+  );
+  assert.equal(direct.id, '19001');
+  assert.equal(direct.posted_at, '2026-12-03T01:20:00.000Z');
+  assert.equal(direct.hook_text, 'Live details tweet from direct wrapper');
+  assert.equal(direct.snapshot.impressions, 3100);
+  assert.equal(direct.snapshot.likes, 77);
+  assert.equal(direct.snapshot.replies, 8);
+  assert.equal(direct.snapshot.reposts, 5);
+  assert.equal(direct.snapshot.saves, 11);
+  assert.equal(direct.snapshot.profile_visits, 9);
+  assert.equal(direct.snapshot.detail_expands, 24);
+
+  const timers: NodeJS.Timeout[] = [];
+  const asyncDriver = new CdpDriver({
+    openPage: async (initialUrl: string) => {
+      const currentUrl = initialUrl;
+      const listeners: Array<{ pattern: string | RegExp; handler: JsonResponseHandler }> = [];
+      return {
+        goto: async () => {
+          const emit = (url: string, data: unknown) => {
+            for (const l of listeners) {
+              const ok = typeof l.pattern === 'string' ? url.includes(l.pattern) : l.pattern.test(url);
+              if (ok) void l.handler({ url, status: 200, data });
+            }
+          };
+          emit('https://x.com/i/api/graphql/hash1/DataSaverMode', { data: { viewer: {} } });
+          // Fire contentPageQuery 450ms after DataSaverMode (> 350ms default quietMs, < 800ms XProvider quietMs)
+          const timer = setTimeout(() => {
+            emit('https://x.com/i/api/graphql/hash2/contentPageQuery', {
+              data: {
+                viewer_v2: {
+                  user_results: {
+                    result: {
+                      tweets_results: [
+                        {
+                          id: 'VHdlZXQ6MTkwMDI=',
+                          rest_id: '19002',
+                          result: {
+                            __typename: 'Tweet',
+                            rest_id: '19002',
+                            details: {
+                              created_at_ms: createdMs,
+                              full_text: 'Live array tweets_results post'
+                            },
+                            organic_metrics_total: [
+                              { metric_type: 'Impressions', metric_value: 8400 },
+                              { metric_type: 'Likes', metric_value: 210 },
+                              { metric_type: 'Replies', metric_value: 18 },
+                              { metric_type: 'Reposts', metric_value: 27 },
+                              { metric_type: 'Bookmarks', metric_value: 44 },
+                              { metric_type: 'ProfileClicks', metric_value: 31 },
+                              { metric_type: 'DetailExpands', metric_value: 95 }
+                            ],
+                            legacy: { entities: { urls: [] } }
+                          }
+                        },
+                        {
+                          id: 'VHdlZXQ6dG9tYg==',
+                          rest_id: '19003',
+                          result: {
+                            __typename: 'TweetTombstone',
+                            tombstone: { text: 'deleted' }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            });
+          }, 450);
+          timers.push(timer);
+        },
+        evaluate: async <T = unknown>() => null as T,
+        url: async () => currentUrl,
+        title: async () => 'Post analytics / X',
+        bodyText: async () => '',
+        onJsonResponse: (pattern, handler) => {
+          const item = { pattern, handler };
+          listeners.push(item);
+          return () => {
+            const idx = listeners.indexOf(item);
+            if (idx >= 0) listeners.splice(idx, 1);
+          };
+        },
+        close: async () => {}
+      } as BrowserPage;
+    }
+  });
+
+  try {
+    const xp = new XProvider({ settleMs: 1200 });
+    const res = await xp.collectOwnPosts({
+      lane: 'x-en',
+      laneConfig: { platform: 'x', handle: 'sample' },
+      credentials: {},
+      driver: asyncDriver
+    });
+    assert.equal(res.status, 'ok');
+    assert.equal(res.posts.length, 1);
+    assert.equal(res.posts[0].id, '19002');
+    assert.equal(res.posts[0].url, 'https://x.com/sample/status/19002');
+    assert.equal(res.posts[0].posted_at, '2026-12-03T01:20:00.000Z');
+    assert.equal(res.posts[0].hook_text, 'Live array tweets_results post');
+    assert.equal(res.posts[0].snapshot.impressions, 8400);
+    assert.equal(res.posts[0].snapshot.likes, 210);
+    assert.equal(res.posts[0].snapshot.replies, 18);
+    assert.equal(res.posts[0].snapshot.reposts, 27);
+    assert.equal(res.posts[0].snapshot.saves, 44);
+    assert.equal(res.posts[0].snapshot.profile_visits, 31);
+    assert.equal(res.posts[0].snapshot.detail_expands, 95);
+  } finally {
+    for (const t of timers) clearTimeout(t);
+  }
+});
+
 test('ThreadsProvider isolates multi-post [data-pressable-container] rows and parses xdtTextAppViewer/xth_insights GraphQL', async () => {
   interface MiniEl {
     attrs: Record<string, string>;

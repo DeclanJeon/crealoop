@@ -15,7 +15,7 @@ import { runDemo } from '../src/commands/demo.js';
 import { runInteractiveMenu, runCli, type InteractivePrompter } from '../src/cli.js';
 import { initStateDir, readJsonl, stateCheck, writeYamlFile } from '../src/core/state.js';
 import { saveConfig, loadConfig } from '../src/core/config.js';
-import { saveCredentials } from '../src/core/credentials.js';
+import { loadCredentials, saveCredentials } from '../src/core/credentials.js';
 import { resolveCrealoopPaths } from '../src/core/paths.js';
 import { registerProvider } from '../src/providers/registry.js';
 import { xProvider } from '../src/providers/x.js';
@@ -811,8 +811,91 @@ test('init CLI supports --platforms and --decision flags and interactive wizard 
       assert.ok(notes.some((n) => n.includes('9223')));
       assert.deepEqual(authTargets.sort(), ['threads', 'youtube']);
       assert.equal(wizRes.authChecks?.length, 2);
+      assert.ok(notes.some((n) => /✓\s*youtube:/i.test(n)));
+      assert.ok(notes.some((n) => /✓\s*threads:/i.test(n)));
     } finally {
       fs.rmSync(wsWiz, { recursive: true, force: true });
+    }
+
+    // Pressing Enter on empty @clack/prompts text/password (undefined) must not save "undefined",
+    // and CLI init must print both pass (✓) and warn (⚠) authChecks outcomes to stdout.
+    const wsEmptyPrompt = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-init-empty-'));
+    try {
+      const emptyNotes: string[] = [];
+      const emptyPrompter: InitPrompter = {
+        intro: () => {},
+        note: (msg) => {
+          if (msg) emptyNotes.push(msg);
+        },
+        outro: () => {},
+        select: (async (opts: { message: string }) => {
+          if (/language|언어/i.test(opts.message)) return 'en';
+          if (/llm/i.test(opts.message)) return 'none';
+          if (/jev|semantic|decision/i.test(opts.message)) return 'openrouter';
+          return 'none';
+        }) as InitPrompter['select'],
+        multiselect: (async () => ['youtube', 'x']) as InitPrompter['multiselect'],
+        text: (async () => undefined as unknown as string) as InitPrompter['text'],
+        password: (async () => undefined as unknown as string) as InitPrompter['password'],
+        confirm: (async () => true) as InitPrompter['confirm'],
+        isCancel: (_v): _v is symbol => false
+      };
+
+      const emptyRes = await runInit({
+        workspace: wsEmptyPrompt,
+        prompter: emptyPrompter,
+        piKeyResolver: () => '',
+        scanCdpPortsFn: async () => [9223],
+        runAuthFn: async (authOpts) => {
+          const target = authOpts?.target ?? '';
+          if (target === 'youtube') {
+            return {
+              ok: true,
+              mode: 'browser',
+              target,
+              locale: 'en',
+              message: 'authenticated'
+            };
+          }
+          return {
+            ok: false,
+            mode: 'browser',
+            target,
+            locale: 'en',
+            message: 'auth failed/timed out'
+          };
+        }
+      });
+
+      const emptyPaths = resolveCrealoopPaths({ workspace: wsEmptyPrompt });
+      const emptyCfg = loadConfig(emptyPaths.configPath);
+      const emptyCreds = loadCredentials(emptyPaths.credentialsPath);
+      assert.equal(emptyRes.memoryRoot, path.join(wsEmptyPrompt, 'memory'));
+      assert.equal(emptyCfg.profiles.default.memory_root, path.join(wsEmptyPrompt, 'memory'));
+      assert.doesNotMatch(emptyCfg.profiles.default.memory_root, /undefined$/);
+      assert.equal(emptyCreds.decision?.openrouter_api_key, undefined);
+      assert.ok(emptyNotes.some((n) => n.includes('✓ youtube: authenticated')));
+      assert.ok(emptyNotes.some((n) => n.includes('⚠ x: auth failed/timed out')));
+
+      const chunks: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        const code = await runCli(['init', '--workspace', wsEmptyPrompt], {
+          runInitImpl: async () => emptyRes
+        });
+        assert.equal(code, 0);
+      } finally {
+        process.stdout.write = origWrite;
+      }
+      const stdoutText = chunks.join('');
+      assert.match(stdoutText, /✓ youtube: authenticated/);
+      assert.match(stdoutText, /⚠ x: auth failed\/timed out/);
+    } finally {
+      fs.rmSync(wsEmptyPrompt, { recursive: true, force: true });
     }
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });

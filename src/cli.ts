@@ -10,7 +10,7 @@ import type { BrowserDriver, createBrowserDriver } from './browser/driver.js';
 import { runDemo } from './commands/demo.js';
 import { runDoctor } from './commands/doctor.js';
 import { runDraft } from './commands/draft.js';
-import { parseDecisionMode, parsePlatformsCsv, runInit } from './commands/init.js';
+import { formatAuthCheckLines, parseDecisionMode, parsePlatformsCsv, runInit } from './commands/init.js';
 import { runMemory } from './commands/memory.js';
 import { runProvider } from './commands/provider.js';
 import { runReview } from './commands/review.js';
@@ -208,6 +208,7 @@ export interface CliDependencies {
   browserDriver?: BrowserDriver;
   createBrowserDriverImpl?: typeof createBrowserDriver;
   runCollectImpl?: typeof runCollect;
+  runInitImpl?: typeof runInit;
 }
 
 export async function runInteractiveMenu(opts: {
@@ -552,7 +553,8 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
 
   switch (command) {
     case 'init': {
-      const res = await runInit({
+      const initFn = deps.runInitImpl ?? runInit;
+      const res = await initFn({
         workspace: workspaceOpt,
         lang: langOpt,
         profile: profileOpt,
@@ -572,6 +574,11 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
         process.stdout.write(
           `Decision QA: ${res.decision.mode}${res.decision.model ? ` (${res.decision.model})` : ''}\n`
         );
+      }
+      if (res.authChecks && res.authChecks.length > 0) {
+        for (const line of formatAuthCheckLines(res.authChecks)) {
+          process.stdout.write(`${line}\n`);
+        }
       }
       if (res.gitignore.updated) {
         process.stdout.write(
