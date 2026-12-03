@@ -60,24 +60,29 @@ export function redactUnknown<T>(value: T): T {
 }
 
 /**
- * Resolve the OpenRouter API key via `pi auth print-api-key --provider openrouter`
- * (`shell: false`). Returns trimmed key or `''` when unavailable. Never logs or persists to disk.
+ * Resolve the OpenRouter API key or OAuth bearer token via `pi auth print-api-key --provider openrouter`
+ * with fallback to `pi auth print-bearer-token --provider openrouter` (`shell: false`).
+ * Returns trimmed credential or `''` when unavailable. Never logs or persists to disk.
  */
 export function resolvePiOpenRouterKey(execFileSyncImpl?: PiExecFileSync): string {
   const run =
     execFileSyncImpl ??
     ((file, args, options) => execFileSync(file, args, options) as unknown as string);
-  try {
-    const raw = run('pi', ['auth', 'print-api-key', '--provider', 'openrouter'], {
-      encoding: 'utf8',
-      shell: false,
-      timeout: 5000,
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
-    return typeof raw === 'string' ? raw.trim() : String(raw ?? '').trim();
-  } catch {
-    return '';
+  for (const subcommand of ['print-api-key', 'print-bearer-token'] as const) {
+    try {
+      const raw = run('pi', ['auth', subcommand, '--provider', 'openrouter'], {
+        encoding: 'utf8',
+        shell: false,
+        timeout: 5000,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      const trimmed = typeof raw === 'string' ? raw.trim() : String(raw ?? '').trim();
+      if (trimmed) return trimmed;
+    } catch {
+      // Try next auth lookup mode (e.g. OAuth bearer token when OpenRouter uses /login).
+    }
   }
+  return '';
 }
 
 function parseUsage(raw: unknown): DecisionClassifyResult['usage'] | undefined {

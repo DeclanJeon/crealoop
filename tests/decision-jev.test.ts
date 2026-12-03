@@ -217,6 +217,14 @@ test('pi mode resolves OpenRouter key via resolvePiOpenRouterKey and caches in m
     assert.equal(execArgs.shell, false);
 
     assert.equal(
+      resolvePiOpenRouterKey((_file, args) => {
+        if (args[1] === 'print-api-key') throw new Error('oauth only');
+        return '  oauth-bearer-tok  \n';
+      }),
+      'oauth-bearer-tok'
+    );
+
+    assert.equal(
       resolvePiOpenRouterKey(() => {
         throw new Error('ENOENT');
       }),
