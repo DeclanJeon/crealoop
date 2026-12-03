@@ -1034,3 +1034,57 @@ test('draft CLI output prints concise Stage 0 memory preload summary', async () 
     fs.rmSync(ws, { recursive: true, force: true });
   }
 });
+
+test('withCollectBrowserDriver and runDoctor honor profile.cdp_port pinning', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'crealoop-cdp-pin-'));
+  try {
+    await runInit({
+      workspace: ws,
+      lanes: { 'x-en': { platform: 'x', kpi: 'likes' } },
+      browserDriver: 'cdp',
+      nonInteractive: true
+    });
+    const paths = resolveCrealoopPaths({ workspace: ws });
+    const cfg = loadConfig(paths.configPath);
+    cfg.profiles.default.cdp_port = 9223;
+    saveConfig(paths.configPath, cfg);
+
+    let capturedCdpPort: number | undefined;
+    const fakeDriver: BrowserDriver = {
+      kind: 'cdp',
+      withTempPage: async (_url, fn) => fn({} as any),
+      onJsonResponse: () => () => {},
+      waitForLoggedIn: async () => true,
+      close: async () => {}
+    };
+    const code = await runCli(['collect', '--workspace', ws, '--lane', 'x-en'], {
+      createBrowserDriverImpl: async (_kind, opts) => {
+        capturedCdpPort = opts?.cdpPort;
+        return fakeDriver;
+      },
+      runCollectImpl: async () => ({
+        ok: true,
+        paused: false,
+        status: 'ok',
+        appended: 0,
+        expired: 0,
+        enqueued: 0,
+        calibrationRows: 0,
+        posts: []
+      })
+    });
+    assert.equal(code, 0);
+    assert.equal(capturedCdpPort, 9223);
+
+    const docRes = await runDoctor({
+      workspace: ws,
+      scanCdpPortsFn: async () => [9223],
+      schedulerStatusFn: () => ({ ok: true, driver: 'systemd', installed: false, detail: 'none' })
+    });
+    const cdpCheck = docRes.checks.find((c) => c.name === 'cdp');
+    assert.equal(cdpCheck?.status, 'pass');
+    assert.match(cdpCheck?.detail ?? '', /Pinned CDP port 9223/);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});

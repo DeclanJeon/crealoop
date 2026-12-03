@@ -327,9 +327,25 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorResult>
       detail: 'No browser-only lanes require CDP (API or manual/CSV mode)'
     });
   } else {
+    const pinnedPortRaw =
+      typeof activeProfile?.cdp_port === 'number'
+        ? activeProfile.cdp_port
+        : env.CREALOOP_CDP_PORT
+          ? Number(env.CREALOOP_CDP_PORT)
+          : undefined;
+    const pinnedPort =
+      typeof pinnedPortRaw === 'number' &&
+      Number.isInteger(pinnedPortRaw) &&
+      pinnedPortRaw > 0 &&
+      pinnedPortRaw <= 65535
+        ? pinnedPortRaw
+        : undefined;
+    const scanStart = pinnedPort ?? 9222;
+    const scanEnd = pinnedPort ?? 9229;
+
     let openPorts: number[] = [];
     try {
-      openPorts = await (opts.scanCdpPortsFn ?? (() => scanOpenCdpPorts(9222, 9229)))();
+      openPorts = await (opts.scanCdpPortsFn ?? (() => scanOpenCdpPorts(scanStart, scanEnd)))();
     } catch {
       openPorts = [];
     }
@@ -337,13 +353,17 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorResult>
       checks.push({
         name: 'cdp',
         status: 'pass',
-        detail: `Open CDP port(s) on 9222-9229: ${openPorts.join(', ')} (browser lanes: ${browserLanes.join(', ')})`
+        detail: pinnedPort
+          ? `Pinned CDP port ${pinnedPort} is open (browser lanes: ${browserLanes.join(', ')})`
+          : `Open CDP port(s) on 9222-9229: ${openPorts.join(', ')} (browser lanes: ${browserLanes.join(', ')})`
       });
     } else {
       checks.push({
         name: 'cdp',
         status: 'warn',
-        detail: `No open CDP port detected on 9222-9229 for browser lane(s): ${browserLanes.join(', ')}; start Chrome with --remote-debugging-port=9222 or run "crealoop auth"`
+        detail: pinnedPort
+          ? `Pinned CDP port ${pinnedPort} is not open for browser lane(s): ${browserLanes.join(', ')}; start Chrome with --remote-debugging-port=${pinnedPort} or run "crealoop auth"`
+          : `No open CDP port detected on 9222-9229 for browser lane(s): ${browserLanes.join(', ')}; start Chrome with --remote-debugging-port=9222 or run "crealoop auth"`
       });
     }
   }

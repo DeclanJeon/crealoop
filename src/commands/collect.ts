@@ -122,6 +122,28 @@ export interface CollectBrowserDriverOptions {
   platform?: NodeJS.Platform;
 }
 
+function resolveConfiguredCdpPort(
+  profile: ProfileConfig,
+  env?: NodeJS.ProcessEnv
+): number | undefined {
+  if (
+    typeof profile.cdp_port === 'number' &&
+    Number.isInteger(profile.cdp_port) &&
+    profile.cdp_port > 0 &&
+    profile.cdp_port <= 65535
+  ) {
+    return profile.cdp_port;
+  }
+  const raw = env?.CREALOOP_CDP_PORT ?? process.env.CREALOOP_CDP_PORT;
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+      return parsed;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Instantiate and dispose a `BrowserDriver` around one or more `runCollect()` calls
  * when any target non-manual/non-csv lane requires browser collection.
@@ -146,12 +168,14 @@ export async function withCollectBrowserDriver<T>(
   }
 
   const factory = opts.createBrowserDriverImpl ?? createBrowserDriver;
+  const cdpPort = resolveConfiguredCdpPort(opts.profile, opts.env);
   let driver: BrowserDriver | undefined;
   let ownsDriver = false;
   try {
     driver = await factory(opts.profile.browser_driver ?? 'auto', {
       profileDir: opts.browserProfileDir,
       autoLaunch: true,
+      ...(cdpPort !== undefined ? { cdpPort } : {}),
       ...(opts.env ? { env: opts.env } : {}),
       ...(opts.platform ? { platform: opts.platform } : {})
     });

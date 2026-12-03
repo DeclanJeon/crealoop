@@ -106,6 +106,28 @@ function isSupportedPlatform(target: string): target is PlatformId {
   );
 }
 
+function resolveConfiguredCdpPort(
+  profile: ProfileConfig,
+  env: NodeJS.ProcessEnv
+): number | undefined {
+  if (
+    typeof profile.cdp_port === 'number' &&
+    Number.isInteger(profile.cdp_port) &&
+    profile.cdp_port > 0 &&
+    profile.cdp_port <= 65535
+  ) {
+    return profile.cdp_port;
+  }
+  const raw = env.CREALOOP_CDP_PORT;
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+      return parsed;
+    }
+  }
+  return undefined;
+}
+
 function readHealthState(healthPath: string): HealthState {
   if (!fs.existsSync(healthPath)) {
     return {
@@ -333,10 +355,12 @@ async function handleAuthRepair(opts: {
   let browserRepaired: string[] = [];
   if (shouldRunBrowserRepair) {
     const ownsDriver = !opts.driver;
+    const cdpPort = resolveConfiguredCdpPort(opts.profile, opts.env);
     const driver =
       opts.driver ??
       (await createBrowserDriver(opts.profile.browser_driver ?? 'auto', {
         profileDir: opts.browserProfileDir,
+        ...(cdpPort !== undefined ? { cdpPort } : {}),
         env: opts.env,
         platform: opts.platform
       }));
@@ -465,12 +489,14 @@ async function handleApiAuth(opts: {
 }): Promise<RunAuthResult> {
   if (opts.target === 'youtube') {
     const ownsDriver = !opts.runOpts.driver && !opts.runOpts.openUrl;
+    const cdpPort = resolveConfiguredCdpPort(opts.profile, opts.env);
     const driver =
       opts.runOpts.driver ??
       (opts.runOpts.openUrl
         ? undefined
         : await createBrowserDriver(opts.profile.browser_driver ?? 'auto', {
             profileDir: opts.browserProfileDir,
+            ...(cdpPort !== undefined ? { cdpPort } : {}),
             env: opts.env,
             platform: opts.platform
           }));
@@ -737,10 +763,12 @@ export async function runAuth(opts: RunAuthOptions = {}): Promise<RunAuthResult>
   }
 
   const ownsDriver = !opts.driver;
+  const cdpPort = resolveConfiguredCdpPort(profile, env);
   const driver =
     opts.driver ??
     (await createBrowserDriver(profile.browser_driver ?? 'auto', {
       profileDir: paths.browserProfileDir,
+      ...(cdpPort !== undefined ? { cdpPort } : {}),
       env,
       platform
     }));

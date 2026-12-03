@@ -73,6 +73,7 @@ export interface ProfileConfig {
   memory_root: string;
   state_dir?: string;
   browser_driver?: BrowserDriverKind;
+  cdp_port?: number;
   post_sync_cmd?: string[];
   max_reviews_per_run?: number;
   review_mode?: 'queue-only' | 'auto';

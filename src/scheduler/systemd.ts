@@ -79,7 +79,10 @@ function quoteSystemdArg(arg: string): string {
 }
 
 function formatExecStart(binPath: string, args: string[]): string {
-  return [binPath, ...args].map(quoteSystemdArg).join(' ');
+  const parts = path.isAbsolute(binPath)
+    ? [binPath, ...args]
+    : ['/usr/bin/env', binPath, ...args];
+  return parts.map(quoteSystemdArg).join(' ');
 }
 
 /** Resolve the user's systemd `--user` unit directory without hardcoding any home path. */
@@ -119,6 +122,8 @@ export function renderSystemdUnits(opts: SchedulerRenderOptions = {}): SystemdUn
     '[Service]',
     'Type=oneshot',
     `ExecStart=${collectExec}`,
+    'TimeoutStartSec=180s',
+    'NoNewPrivileges=yes',
     ''
   ].join('\n');
 
@@ -143,6 +148,8 @@ export function renderSystemdUnits(opts: SchedulerRenderOptions = {}): SystemdUn
     '[Service]',
     'Type=oneshot',
     `ExecStart=${reviewExec}`,
+    'TimeoutStartSec=360s',
+    'NoNewPrivileges=yes',
     ''
   ].join('\n');
 
@@ -166,6 +173,8 @@ export function renderSystemdUnits(opts: SchedulerRenderOptions = {}): SystemdUn
     '[Service]',
     'Type=oneshot',
     `ExecStart=${memoryExec}`,
+    'TimeoutStartSec=120s',
+    'NoNewPrivileges=yes',
     ''
   ].join('\n');
 

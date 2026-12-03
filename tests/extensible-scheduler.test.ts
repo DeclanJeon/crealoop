@@ -120,8 +120,13 @@ test('renderSystemdUnits emits two separate OnCalendar= lines (no comma-separate
   assert.doesNotMatch(units.reviewTimer, /09:30,21:30/);
   assert.match(units.reviewTimer, /^OnCalendar=\*-\*-\* 09:30:00$/m);
   assert.match(units.reviewTimer, /^OnCalendar=\*-\*-\* 21:30:00$/m);
-  assert.match(units.collectService, /ExecStart=.*collect/);
+  assert.match(units.collectService, /^ExecStart=\/usr\/bin\/env crealoop collect/m);
+  assert.match(units.collectService, /TimeoutStartSec=180s/);
+  assert.match(units.collectService, /NoNewPrivileges=yes/);
   assert.match(units.collectTimer, /OnUnitActiveSec=30m/);
+
+  const absUnits = renderSystemdUnits({ binPath: '/opt/bin/crealoop', workspace: '/tmp/ws' });
+  assert.match(absUnits.collectService, /^ExecStart=\/opt\/bin\/crealoop collect/m);
 
   const launchd = renderLaunchdPlists({ binPath: 'crealoop', workspace: '/tmp/ws' });
   assert.match(launchd.collectPlist, /<plist/);

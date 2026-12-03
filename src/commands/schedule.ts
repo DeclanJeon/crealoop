@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { getActiveProfile, loadConfig } from '../core/config.js';
 import { loadCredentials } from '../core/credentials.js';
 import { resolveCrealoopPaths } from '../core/paths.js';
@@ -59,6 +60,42 @@ export interface RunScheduleResult {
   commands?: string[];
   watchResult?: WatchLoopResult;
   message: string;
+}
+
+function resolveDefaultBinPath(
+  explicit?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string {
+  if (explicit) return explicit;
+  const pathEnv = env.PATH ?? env.Path ?? '';
+  const exts =
+    platform === 'win32'
+      ? (env.PATHEXT ?? '.CMD;.EXE;.BAT;.COM').split(';').filter(Boolean)
+      : [''];
+  for (const dir of pathEnv.split(path.delimiter).filter(Boolean)) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, `crealoop${ext}`);
+      try {
+        const stat = fs.statSync(candidate);
+        if (!stat.isFile()) continue;
+        fs.accessSync(candidate, platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK);
+        return candidate;
+      } catch {
+        // Continue scanning PATH.
+      }
+    }
+  }
+  const entry = process.argv[1];
+  if (entry && path.isAbsolute(entry) && /(?:crealoop|cli\.js)$/i.test(entry)) {
+    try {
+      fs.accessSync(entry, platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK);
+      return entry;
+    } catch {
+      // Fallback below.
+    }
+  }
+  return 'crealoop';
 }
 
 /**
@@ -177,7 +214,7 @@ export async function runSchedule(opts: RunScheduleOptions = {}): Promise<RunSch
   }
 
   const renderOpts = {
-    binPath: opts.binPath || 'crealoop',
+    binPath: resolveDefaultBinPath(opts.binPath, env, platform),
     workspace: opts.workspace,
     profile: opts.profileName,
     collectIntervalMinutes: opts.collectIntervalMinutes,
