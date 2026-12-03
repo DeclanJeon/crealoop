@@ -83,10 +83,7 @@ async function resolveJevClassifierModel(
     const fromAll = allModels.find(
       (m) => m.id === needle || `${m.provider}/${m.id}` === needle
     );
-    if (
-      fromAll &&
-      (ctx.modelRegistry.hasConfiguredAuth(fromAll as never) || fromAll.provider === "opencode")
-    ) {
+    if (fromAll && ctx.modelRegistry.hasConfiguredAuth(fromAll as never)) {
       return fromAll;
     }
     return undefined;
@@ -100,7 +97,7 @@ async function resolveJevClassifierModel(
   for (const [provider, id] of JEV_MODEL_CANDIDATES) {
     const candidate = ctx.modelRegistry.findOfType("classifier", provider, id);
     if (!candidate) continue;
-    if (ctx.modelRegistry.hasConfiguredAuth(candidate as never) || provider === "opencode") {
+    if (ctx.modelRegistry.hasConfiguredAuth(candidate as never)) {
       return candidate;
     }
   }

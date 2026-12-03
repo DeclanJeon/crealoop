@@ -80,6 +80,10 @@ function cloneQaResults(results: QaResult[]): QaResult[] {
   }));
 }
 
+function hasNonEmptyText(value?: string): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 function getOrCreateGate(
   results: QaResult[],
   gate: QaResult['gate']
@@ -207,6 +211,13 @@ export async function runSemanticDraftGates(
 
     const lockedAntiPatterns = antiPatterns.filter((entry) => entry.status === 'locked');
     const questions: Record<string, DecisionQuestion> = {};
+    const effectiveThumbnailPath = opts.thumbnailPath ?? draftInput.thumbnailPath;
+    const includeHookAlignment =
+      hasNonEmptyText(draftInput.title) ||
+      hasNonEmptyText(draftInput.thumbnail_text) ||
+      hasNonEmptyText(effectiveThumbnailPath) ||
+      hasNonEmptyText(draftInput.opening_3s);
+    const isQuickMode = draftInput.mode === 'quick';
 
     lockedAntiPatterns.forEach((entry, index) => {
       questions[`ap_${index}`] = {
@@ -219,15 +230,17 @@ export async function runSemanticDraftGates(
       };
     });
 
-    questions.hook_aligned = {
-      type: 'bool',
-      instructions:
-        'Is the hook semantically aligned with the title, thumbnail text/image, and opening 3 seconds without misleading clickbait?',
-      criteria: {
-        true: 'Hook, title, thumbnail, and opening 3s promise the same core topic and angle.',
-        false: 'Hook, title, thumbnail, or opening 3s contradict each other or misrepresent the content.'
-      }
-    };
+    if (includeHookAlignment) {
+      questions.hook_aligned = {
+        type: 'bool',
+        instructions:
+          'Is the hook semantically aligned with the title, thumbnail text/image, and opening 3 seconds without misleading clickbait?',
+        criteria: {
+          true: 'Hook, title, thumbnail, and opening 3s promise the same core topic and angle.',
+          false: 'Hook, title, thumbnail, or opening 3s contradict each other or misrepresent the content.'
+        }
+      };
+    }
 
     questions.demand_grounded = {
       type: 'bool',
@@ -258,7 +271,7 @@ export async function runSemanticDraftGates(
       }))
     };
 
-    const thumbImage = tryLoadThumbnailImage(opts.thumbnailPath ?? draftInput.thumbnailPath);
+    const thumbImage = tryLoadThumbnailImage(effectiveThumbnailPath);
     const classifyRes = await adapter.classify({
       state,
       questions,
@@ -310,40 +323,44 @@ export async function runSemanticDraftGates(
       gAnti.matchedIds = Array.from(matchedAntiIds);
     }
 
-    const hookAns = classifyRes.answers.hook_aligned;
-    if (hookAns && hookAns.type === 'bool') {
-      const hookStatus = evaluateTriState(hookAns.probability, {
-        direction: 'compliance',
-        high: thresholds.hookPass,
-        low: thresholds.hookWarn
-      });
-      if (hookStatus !== 'PASS') {
-        const gHook = getOrCreateGate(results, 'G-HOOK');
-        gHook.status = escalateStatus(gHook.status, hookStatus);
-        gHook.reasons.push(
-          `Semantic hook alignment ${hookStatus === 'FAIL' ? 'failed' : 'uncertain'} (p=${hookAns.probability.toFixed(2)})`
-        );
+    if (includeHookAlignment) {
+      const hookAns = classifyRes.answers.hook_aligned;
+      if (hookAns && hookAns.type === 'bool') {
+        const rawHookStatus = evaluateTriState(hookAns.probability, {
+          direction: 'compliance',
+          high: thresholds.hookPass,
+          low: thresholds.hookWarn
+        });
+        const hookStatus = isQuickMode && rawHookStatus === 'FAIL' ? 'WARN' : rawHookStatus;
+        if (hookStatus !== 'PASS') {
+          const gHook = getOrCreateGate(results, 'G-HOOK');
+          gHook.status = escalateStatus(gHook.status, hookStatus);
+          gHook.reasons.push(
+            `Semantic hook alignment ${hookStatus === 'FAIL' ? 'failed' : 'uncertain'} (p=${hookAns.probability.toFixed(2)})`
+          );
+        }
+        calRecords.push({
+          at: nowIso,
+          stage: 'draft',
+          ...(lane ? { lane } : {}),
+          model: classifyRes.model || adapter.model,
+          question_id: 'hook_aligned',
+          question_type: 'bool',
+          probability: hookAns.probability,
+          status: hookStatus,
+          ...(classifyRes.usage?.cost !== undefined ? { cost: classifyRes.usage.cost } : {})
+        });
       }
-      calRecords.push({
-        at: nowIso,
-        stage: 'draft',
-        ...(lane ? { lane } : {}),
-        model: classifyRes.model || adapter.model,
-        question_id: 'hook_aligned',
-        question_type: 'bool',
-        probability: hookAns.probability,
-        status: hookStatus,
-        ...(classifyRes.usage?.cost !== undefined ? { cost: classifyRes.usage.cost } : {})
-      });
     }
 
     const demandAns = classifyRes.answers.demand_grounded;
     if (demandAns && demandAns.type === 'bool') {
-      const demandStatus = evaluateTriState(demandAns.probability, {
+      const rawDemandStatus = evaluateTriState(demandAns.probability, {
         direction: 'compliance',
         high: thresholds.demandPass,
         low: thresholds.demandWarn
       });
+      const demandStatus = isQuickMode && rawDemandStatus === 'FAIL' ? 'WARN' : rawDemandStatus;
       if (demandStatus !== 'PASS') {
         const gDemand = getOrCreateGate(results, 'G-DEMAND');
         gDemand.status = escalateStatus(gDemand.status, demandStatus);

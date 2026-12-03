@@ -329,6 +329,7 @@ export class OpenRouterJevDecisionAdapter implements DecisionAdapter {
     }
 
     const endpoint = `${this.baseUrl.replace(/\/+$/, '')}/systemone`;
+    const signal = opts?.signal ?? AbortSignal.timeout(30_000);
     const resp = await this.fetchFn(endpoint, {
       method: 'POST',
       headers: {
@@ -340,7 +341,7 @@ export class OpenRouterJevDecisionAdapter implements DecisionAdapter {
         state: wireState,
         questions: wireQuestions
       }),
-      ...(opts?.signal ? { signal: opts.signal } : {})
+      signal
     });
 
     if (!resp.ok) {

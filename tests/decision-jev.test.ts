@@ -52,6 +52,7 @@ test('OpenRouterJevDecisionAdapter handles bool->noul, state-image-urls, redacti
   let capturedUrl = '';
   let capturedHeaders: Record<string, string> = {};
   let capturedBody: Record<string, unknown> = {};
+  let capturedSignal: AbortSignal | undefined;
 
   const adapter = new OpenRouterJevDecisionAdapter({
     mode: 'openrouter',
@@ -59,6 +60,7 @@ test('OpenRouterJevDecisionAdapter handles bool->noul, state-image-urls, redacti
     baseUrl: `${DEFAULT_OPENROUTER_BASE_URL}///`,
     fetchFn: async (input, init) => {
       capturedUrl = String(input);
+      capturedSignal = init?.signal ?? undefined;
       capturedHeaders = Object.fromEntries(
         Object.entries((init?.headers as Record<string, string>) ?? {}).map(([k, v]) => [
           k.toLowerCase(),
@@ -115,6 +117,7 @@ test('OpenRouterJevDecisionAdapter handles bool->noul, state-image-urls, redacti
 
   const result = await adapter.classify(ctx);
   assert.equal(capturedUrl, 'https://openrouter.ai/api/v1/systemone');
+  assert.ok(capturedSignal instanceof AbortSignal, 'Expected default AbortSignal.timeout');
   assert.equal(capturedHeaders.authorization, `Bearer ${fakeKey}`);
   assert.equal(capturedHeaders['content-type'], 'application/json');
   assert.equal(capturedBody.model, DEFAULT_JEV_MODEL);
@@ -472,6 +475,72 @@ test('evaluateTriState and runSemanticDraftGates enforce 2-stage short-circuit, 
     );
     assert.equal(hookDemandFailRes.find((g) => g.gate === 'G-HOOK')?.status, 'FAIL');
     assert.equal(hookDemandFailRes.find((g) => g.gate === 'G-DEMAND')?.status, 'FAIL');
+
+    // 5) quick mode caps semantic G-HOOK and G-DEMAND at WARN while keeping G-ANTI FAIL
+    const quickModeRes = await runSemanticDraftGates(
+      {
+        platform: 'youtube',
+        mode: 'quick',
+        hook_text: 'Quick hype draft',
+        title: 'Quick hype draft',
+        opening_3s: 'Quick hype draft opener'
+      },
+      [antiPatterns[0]],
+      deterministicPass,
+      {
+        id: 'openrouter-jev',
+        mode: 'openrouter',
+        model: DEFAULT_JEV_MODEL,
+        isAvailable: async () => true,
+        classify: async () => ({
+          model: DEFAULT_JEV_MODEL,
+          answers: {
+            ap_0: { type: 'bool', probability: 0.88 },
+            hook_aligned: { type: 'bool', probability: 0.15 },
+            demand_grounded: { type: 'bool', probability: 0.2 }
+          }
+        })
+      }
+    );
+    assert.equal(quickModeRes.find((g) => g.gate === 'G-HOOK')?.status, 'WARN');
+    assert.equal(quickModeRes.find((g) => g.gate === 'G-DEMAND')?.status, 'WARN');
+    assert.equal(quickModeRes.find((g) => g.gate === 'G-ANTI')?.status, 'FAIL');
+
+    // 6) text-only x draft without title/thumbnail_text/thumbnailPath/opening_3s skips hook_aligned
+    let seenQuestionsForTextOnly: string[] = [];
+    const textOnlyRes = await runSemanticDraftGates(
+      {
+        platform: 'x',
+        mode: 'regular',
+        hook_text: 'Text-only X post hook',
+        hypothesis: 'Builders reply to specific benchmarks',
+        p10: 10,
+        p50: 25,
+        p90: 60,
+        kill_condition: 'impressions < 300'
+      },
+      [],
+      deterministicPass,
+      {
+        id: 'openrouter-jev',
+        mode: 'openrouter',
+        model: DEFAULT_JEV_MODEL,
+        isAvailable: async () => true,
+        classify: async (ctx) => {
+          seenQuestionsForTextOnly = Object.keys(ctx.questions);
+          assert.equal(ctx.questions.hook_aligned, undefined);
+          return {
+            model: DEFAULT_JEV_MODEL,
+            answers: {
+              demand_grounded: { type: 'bool', probability: 0.85 }
+            }
+          };
+        }
+      }
+    );
+    assert.deepEqual(seenQuestionsForTextOnly, ['demand_grounded']);
+    assert.equal(textOnlyRes.find((g) => g.gate === 'G-HOOK')?.status, 'PASS');
+    assert.equal(textOnlyRes.find((g) => g.gate === 'G-DEMAND')?.status, 'PASS');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -698,6 +767,59 @@ test('runDraft, runDoctor, and CLI draft/doctor/help integrate Jev decision laye
     );
     assert.equal(stateCheck(paths.stateDir, ['yt-en']).ok, true);
 
+    // 1b) runDraft in quick mode caps semantic G-HOOK & G-DEMAND at WARN while G-ANTI still blocks
+    const quickStateDir = path.join(ws, 'quick-state');
+    initStateDir(quickStateDir, ['yt-en']);
+    writeYamlFile(path.join(quickStateDir, 'playbook/yt-en/anti-patterns.yaml'), {
+      anti_patterns: [
+        {
+          id: 'ap-sem-quick',
+          statement: 'Avoid deceptive urgency framing',
+          status: 'locked',
+          count: 3,
+          last_validated: '2026-12-03'
+        }
+      ]
+    });
+    const quickWarnPass = await runDraft({
+      stateDir: quickStateDir,
+      lane: 'yt-en',
+      platform: 'youtube',
+      mode: 'quick',
+      hook_text: 'Quick benchmark snippet',
+      title: 'Quick benchmark snippet',
+      opening_3s: 'Quick benchmark snippet in action',
+      decisionAdapter: {
+        id: 'openrouter-jev',
+        mode: 'openrouter',
+        model: DEFAULT_JEV_MODEL,
+        isAvailable: async () => true,
+        classify: async () => ({
+          model: DEFAULT_JEV_MODEL,
+          answers: {
+            ap_0: { type: 'bool', probability: 0.1 },
+            hook_aligned: { type: 'bool', probability: 0.1 },
+            demand_grounded: { type: 'bool', probability: 0.1 }
+          }
+        })
+      }
+    });
+    assert.equal(quickWarnPass.ok, true);
+    assert.equal(quickWarnPass.qaResults.find((g) => g.gate === 'G-HOOK')?.status, 'WARN');
+    assert.equal(quickWarnPass.qaResults.find((g) => g.gate === 'G-DEMAND')?.status, 'WARN');
+    assert.equal(quickWarnPass.qaResults.find((g) => g.gate === 'G-ANTI')?.status, 'PASS');
+
+    const quickAntiBlock = await runDraft({
+      stateDir: quickStateDir,
+      lane: 'yt-en',
+      platform: 'youtube',
+      mode: 'quick',
+      hook_text: 'Act now or miss out forever',
+      decisionAdapter: blockingAdapter
+    });
+    assert.equal(quickAntiBlock.ok, false);
+    assert.equal(quickAntiBlock.blockedBy, 'G-ANTI');
+
     // 2) runDoctor includes decision check with mode, model, available
     const docReady = await runDoctor({
       workspace: ws,
@@ -808,4 +930,5 @@ test('integrations/pi/jev-verifier.ts exports clean Pi extension without persona
   assert.match(src, /jev-1\.13-free/);
   assert.match(src, /jev_verify/);
   assert.match(src, /jev-check/);
+  assert.doesNotMatch(src, /provider\s*===\s*["']opencode["']/);
 });
